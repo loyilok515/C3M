@@ -43,6 +43,8 @@ parser.add_argument('--nTraj', type=int, default=10)
 parser.add_argument('--seed', type=int, default=0)
 parser.add_argument('--sigma', type=float, default=0.)
 parser.add_argument('--save_path', type=str, default=None, help="Path to save the plot image")
+parser.add_argument('--plot_groups', action='store_true', help="Plot predefined groups separately")
+parser.add_argument('--show_units', action='store_true', help="Show units on axes")
 args = parser.parse_args()
 
 np.random.seed(args.seed)
@@ -64,85 +66,149 @@ if __name__ == '__main__':
     xstar_0 = xstar_0.reshape(-1,1)
     xstar, _ = EulerIntegrate(None, f, B, None, ustar, xstar_0, time_bound, time_step, with_tracking=False)
 
-
-    fig = plt.figure(figsize=(8.0, 5.0))
-    if args.plot_type=='3D':
-        # ax = fig.gca(projection='3d')
-        ax = fig.add_subplot(111, projection='3d')
+    # Define state groups for SLUNG_simplified system
+    if args.task == 'SLUNG_simplified' and args.plot_groups:
+        state_groups = [
+            {
+                'dims': [0, 1, 2],  # r_q_x, r_q_y, r_q_z
+                'labels': ['r_q_x', 'r_q_y', 'r_q_z'],
+                'title': 'Quadrotor Position',
+                'ylabel': 'Position (m)',
+                'colors': ['red', 'green', 'blue']
+            },
+            {
+                'dims': [5, 11],  # l, l_dot
+                'labels': ['l', 'l_dot'],
+                'title': 'Cable Length and Rate',
+                'ylabel': 'Length (m) / Rate (m/s)',
+                'colors': ['purple', 'orange']
+            }
+        ]
+        
+        for group_idx, group in enumerate(state_groups):
+            fig = plt.figure(figsize=(8.0, 5.0))
+            ax = fig.gca()
+            
+            # Generate trajectories
+            x_closed = []
+            for _ in range(args.nTraj):
+                xe_0 = XE_INIT_MIN + np.random.rand(len(XE_INIT_MIN)) * (XE_INIT_MAX - XE_INIT_MIN)
+                xinit = xstar_0 + xe_0.reshape(-1,1)
+                x, u = EulerIntegrate(controller, f, B, xstar,ustar,xinit,time_bound,time_step,with_tracking=True,sigma=args.sigma)
+                x_closed.append(x)
+            
+            # Plot trajectories
+            for n_traj in range(args.nTraj):
+                for i, plot_dim in enumerate(group['dims']):
+                    plt.plot(t, [x[plot_dim,0] for x in x_closed[n_traj]][:-1], 
+                           color=group['colors'][i], alpha=0.7,
+                           label=group['labels'][i] if n_traj==0 else None)
+            
+            # Plot reference trajectories
+            for i, plot_dim in enumerate(group['dims']):
+                plt.plot(t, [x[plot_dim,0] for x in xstar][:-1], 'k--', linewidth=2,
+                        label=f'{group["labels"][i]} ref' if i==0 else None)
+            
+            plt.xlabel("Time (s)" if args.show_units else "t")
+            plt.ylabel(group['ylabel'] if args.show_units else "x")
+            plt.title(group['title'])
+            plt.legend(frameon=True)
+            plt.grid(True, alpha=0.3)
+            plt.subplots_adjust(left=left, bottom=bottom, right=right, top=top)
+            
+            if args.save_path is not None:
+                save_path = args.save_path.replace('.png', f'_group_{group_idx+1}.png')
+                plt.savefig(save_path, dpi=300, bbox_inches='tight')
+            else:
+                plt.show()
+        
+        # Save data
+        x_closed = np.array(x_closed)
+        xstar = np.array(xstar)
+        ustar = np.array(ustar)
+        filepath = args.pretrained + '/best_path.npz'
+        np.savez(filepath, x_closed=x_closed, xstar=xstar, ustar=ustar)
+        
     else:
-        ax = fig.gca()
+        # Original plotting code
+        fig = plt.figure(figsize=(8.0, 5.0))
+        if args.plot_type=='3D':
+            # ax = fig.gca(projection='3d')
+            ax = fig.add_subplot(111, projection='3d')
+        else:
+            ax = fig.gca()
 
-    if args.plot_type == 'time':
-        cmap = plt.get_cmap('plasma')
-        colors = [cmap(i) for i in np.linspace(0, 1, len(args.plot_dims))]
+        if args.plot_type == 'time':
+            cmap = plt.get_cmap('plasma')
+            colors = [cmap(i) for i in np.linspace(0, 1, len(args.plot_dims))]
 
-    x_closed = []
-    controls = []
-    errors = []
-    xinits = []
-    for _ in range(args.nTraj):
-        xe_0 = XE_INIT_MIN + np.random.rand(len(XE_INIT_MIN)) * (XE_INIT_MAX - XE_INIT_MIN) # Randomly sample XE_init
-        # xe_0 = XE_INIT_MIN + np.round(np.random.rand(len(XE_INIT_MIN))) * (XE_INIT_MAX) * 2 # Only plot XE_init_min and XE_init_max
-        xinit = xstar_0 + xe_0.reshape(-1,1)
-        xinits.append(xinit)
-        x, u = EulerIntegrate(controller, f, B, xstar,ustar,xinit,time_bound,time_step,with_tracking=True,sigma=args.sigma)
-        x_closed.append(x)
-        controls.append(u)
+        x_closed = []
+        controls = []
+        errors = []
+        xinits = []
+        for _ in range(args.nTraj):
+            xe_0 = XE_INIT_MIN + np.random.rand(len(XE_INIT_MIN)) * (XE_INIT_MAX - XE_INIT_MIN) # Randomly sample XE_init
+            # xe_0 = XE_INIT_MIN + np.round(np.random.rand(len(XE_INIT_MIN))) * (XE_INIT_MAX) * 2 # Only plot XE_init_min and XE_init_max
+            xinit = xstar_0 + xe_0.reshape(-1,1)
+            xinits.append(xinit)
+            x, u = EulerIntegrate(controller, f, B, xstar,ustar,xinit,time_bound,time_step,with_tracking=True,sigma=args.sigma)
+            x_closed.append(x)
+            controls.append(u)
 
-    for n_traj in range(args.nTraj):
-        initial_dist = np.sqrt(((x_closed[n_traj][0] - xstar[0])**2).sum())
-        errors.append([np.sqrt(((x-xs)**2).sum()) / initial_dist for x, xs in zip(x_closed[n_traj][:-1], xstar)])
+        for n_traj in range(args.nTraj):
+            initial_dist = np.sqrt(((x_closed[n_traj][0] - xstar[0])**2).sum())
+            errors.append([np.sqrt(((x-xs)**2).sum()) / initial_dist for x, xs in zip(x_closed[n_traj][:-1], xstar)])
+
+            if args.plot_type=='2D':
+                plt.plot([x[args.plot_dims[0],0] for x in x_closed[n_traj]], [x[args.plot_dims[1],0] for x in x_closed[n_traj]], 'g', label='closed-loop traj' if n_traj==0 else None)
+            elif args.plot_type=='3D':
+                plt.plot([x[args.plot_dims[0],0] for x in x_closed[n_traj]], [x[args.plot_dims[1],0] for x in x_closed[n_traj]], [x[args.plot_dims[2],0] for x in x_closed[n_traj]], 'g', label='closed-loop traj' if n_traj==0 else None)
+            elif args.plot_type=='time':
+                for i, plot_dim in enumerate(args.plot_dims):
+                    plt.plot(t, [x[plot_dim,0] for x in x_closed[n_traj]][:-1], color=colors[i])
+            elif args.plot_type=='error':
+                plt.plot(t, [np.sqrt(((x-xs)**2).sum()) for x, xs in zip(x_closed[n_traj][:-1], xstar)], 'g')
+            elif args.plot_type=='control':
+                for i in range(len(controls[n_traj][0])):  # for each control dimension
+                    plt.plot(t, [u[i,0] for u in controls[n_traj]], label=f'u[{i}]' if n_traj==0 else None)
 
         if args.plot_type=='2D':
-            plt.plot([x[args.plot_dims[0],0] for x in x_closed[n_traj]], [x[args.plot_dims[1],0] for x in x_closed[n_traj]], 'g', label='closed-loop traj' if n_traj==0 else None)
+            plt.plot([x[args.plot_dims[0],0] for x in xstar], [x[args.plot_dims[1],0] for x in xstar], 'k', label='Reference')
+            plt.plot(xstar_0[args.plot_dims[0]], xstar_0[args.plot_dims[1]], 'ro', markersize=3.)
+            plt.xlabel("x (m)" if args.show_units else "x")
+            plt.ylabel("y (m)" if args.show_units else "y")
         elif args.plot_type=='3D':
-            plt.plot([x[args.plot_dims[0],0] for x in x_closed[n_traj]], [x[args.plot_dims[1],0] for x in x_closed[n_traj]], [x[args.plot_dims[2],0] for x in x_closed[n_traj]], 'g', label='closed-loop traj' if n_traj==0 else None)
+            plt.plot([x[args.plot_dims[0],0] for x in xstar], [x[args.plot_dims[1],0] for x in xstar], [x[args.plot_dims[2],0] for x in xstar], 'k', label='Reference')
+            plt.plot(xstar_0[args.plot_dims[0]], xstar_0[args.plot_dims[1]], xstar_0[args.plot_dims[2]], 'ro', markersize=3.)
+            ax.set_xlabel('x (m)' if args.show_units else 'x')
+            ax.set_ylabel('y (m)' if args.show_units else 'y')
+            ax.set_zlabel('z (m)' if args.show_units else 'z')
         elif args.plot_type=='time':
-            for i, plot_dim in enumerate(args.plot_dims):
-                plt.plot(t, [x[plot_dim,0] for x in x_closed[n_traj]][:-1], color=colors[i])
+            for plot_dim in args.plot_dims:
+                plt.plot(t, [x[plot_dim,0] for x in xstar][:-1], 'k')
+            plt.xlabel("Time (s)" if args.show_units else "t")
+            plt.ylabel("State" if args.show_units else "x")
         elif args.plot_type=='error':
-            plt.plot(t, [np.sqrt(((x-xs)**2).sum()) for x, xs in zip(x_closed[n_traj][:-1], xstar)], 'g')
+            plt.xlabel("Time (s)" if args.show_units else "t")
+            plt.ylabel("Error" if args.show_units else "error")
         elif args.plot_type=='control':
-            for i in range(len(controls[n_traj][0])):  # for each control dimension
-                plt.plot(t, [u[i,0] for u in controls[n_traj]], label=f'u[{i}]' if n_traj==0 else None)
+            for i in range(num_dim_control):
+                plt.plot(t, [u[i,0] for u in ustar], 'k')
+            plt.xlabel("Time (s)" if args.show_units else "t")
+            plt.ylabel("Control (N)" if args.show_units else "u")
+        
+        plt.subplots_adjust(left=left, bottom=bottom, right=right, top=top)
+        handles, labels = plt.gca().get_legend_handles_labels()
+        if any(labels):
+            plt.legend(frameon=True)
+        if args.save_path is not None:
+            plt.savefig(args.save_path, dpi=300, bbox_inches='tight')
+        else:
+            plt.show()
 
-    if args.plot_type=='2D':
-        plt.plot([x[args.plot_dims[0],0] for x in xstar], [x[args.plot_dims[1],0] for x in xstar], 'k', label='Reference')
-        plt.plot(xstar_0[args.plot_dims[0]], xstar_0[args.plot_dims[1]], 'ro', markersize=3.)
-        plt.xlabel("x")
-        plt.ylabel("y")
-    elif args.plot_type=='3D':
-        plt.plot([x[args.plot_dims[0],0] for x in xstar], [x[args.plot_dims[1],0] for x in xstar], [x[args.plot_dims[2],0] for x in xstar], 'k', label='Reference')
-        plt.plot(xstar_0[args.plot_dims[0]], xstar_0[args.plot_dims[1]], xstar_0[args.plot_dims[2]], 'ro', markersize=3.)
-        ax.set_xlabel('x')
-        ax.set_ylabel('y')
-        ax.set_zlabel('z')
-    elif args.plot_type=='time':
-        for plot_dim in args.plot_dims:
-            plt.plot(t, [x[plot_dim,0] for x in xstar][:-1], 'k')
-        plt.xlabel("t")
-        plt.ylabel("x")
-    elif args.plot_type=='error':
-        plt.xlabel("t")
-        plt.ylabel("error")
-    elif args.plot_type=='control':
-        for i in range(num_dim_control):
-            plt.plot(t, [u[i,0] for u in ustar], 'k')
-        plt.xlabel("t")
-        plt.ylabel("u")
-    
-    plt.subplots_adjust(left=left, bottom=bottom, right=right, top=top)
-    handles, labels = plt.gca().get_legend_handles_labels()
-    if any(labels):
-        plt.legend(frameon=True)
-    if args.save_path is not None:
-        plt.savefig(args.save_path, dpi=300, bbox_inches='tight')
-    else:
-        plt.show()
-
-    #  Save the best path into log_OCTA
-    x_closed = np.array(x_closed)
-    xstar = np.array(xstar)
-    ustar = np.array(ustar)
-    filepath = args.pretrained + '/best_path.npz'
-    np.savez(filepath, x_closed=x_closed, xstar=xstar, ustar=ustar)
+        #  Save the best path into log_OCTA
+        x_closed = np.array(x_closed)
+        xstar = np.array(xstar)
+        ustar = np.array(ustar)
+        filepath = args.pretrained + '/best_path.npz'
+        np.savez(filepath, x_closed=x_closed, xstar=xstar, ustar=ustar)

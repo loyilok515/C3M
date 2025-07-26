@@ -21,9 +21,9 @@ parser.add_argument('--task', type=str,
                         default='CAR', help='Name of the model.')
 parser.add_argument('--no_cuda', dest='use_cuda', action='store_false', help='Disable cuda.')
 parser.set_defaults(use_cuda=True)
-parser.add_argument('--bs', type=int, default=1024, help='Batch size.')
-parser.add_argument('--num_train', type=int, default=131072, help='Number of samples for training.') # 4096 * 32
-parser.add_argument('--num_test', type=int, default=32768, help='Number of samples for testing.') # 1024 * 32
+parser.add_argument('--bs', type=int, default=512, help='Batch size.')
+parser.add_argument('--num_train', type=int, default=512*32, help='Number of samples for training.') # 1024 * 64
+parser.add_argument('--num_test', type=int, default=512*8, help='Number of samples for testing.') # 1024 * 16
 parser.add_argument('--lr', dest='learning_rate', type=float, default=0.001, help='Base learning rate.')
 parser.add_argument('--epochs', type=int, default=15, help='Number of training epochs.')
 parser.add_argument('--lr_step', type=int, default=5, help='')
@@ -32,6 +32,8 @@ parser.add_argument('--w_ub', type=float, default=10, help='Upper bound of the e
 parser.add_argument('--w_lb', type=float, default=0.1, help='Lower bound of the eigenvalue of the dual metric.')
 parser.add_argument('--log', type=str, help='Path to a directory for storing the log.')
 parser.add_argument('--resume', type=str, default=None, help='Path to checkpoint to resume from.')
+parser.add_argument('--beta', type=int, default=1, help='Penalty coefficient.')
+parser.add_argument('--penalty_step', type=int, default=5, help='')
 
 args = parser.parse_args()
 
@@ -61,6 +63,10 @@ if hasattr(system, 'Bbot_func'):
 
 model = importlib.import_module('model_'+args.task)
 get_model = model.get_model
+
+control_constraint = torch.tensor([2.0, 2.0, 3.0, 2.0])
+if args.use_cuda:
+    control_constraint = control_constraint.cuda()
 
 model_W, model_Wbot, model_u_w1, model_u_w2, W_func, u_func = get_model(num_dim_x, num_dim_control, w_lb=args.w_lb, use_cuda=args.use_cuda)
 
@@ -154,7 +160,7 @@ def loss_pos_matrix_random_sampling(A):
 
 def loss_pos_matrix_eigen_values(A):
     # A: bs x d x d
-    eigv = torch.symeig(A, eigenvectors=True)[0].view(-1)
+    eigv = torch.linalg.eigvalsh(A, UPLO='L').view(-1)
     negative_index = eigv.detach().cpu().numpy() < 0
     negative_eigv = eigv[negative_index]
     return negative_eigv.norm()
@@ -197,18 +203,24 @@ def forward(x, xref, uref, _lambda, verbose=False, acc=False, detach=False):
         C2_inners.append(C2_inner)
         C2s.append(C2)
 
+    #loss = 0
+    #loss += loss_pos_matrix_random_sampling(-Contraction - epsilon * torch.eye(Contraction.shape[-1]).unsqueeze(0).type(x.type()))
+    #loss += loss_pos_matrix_random_sampling(-C1_LHS_1 - epsilon * torch.eye(C1_LHS_1.shape[-1]).unsqueeze(0).type(x.type()))
+    #loss += loss_pos_matrix_random_sampling(args.w_ub * torch.eye(W.shape[-1]).unsqueeze(0).type(x.type()) - W)
+    #loss += 1. * sum([1.*(C2**2).reshape(bs,-1).sum(dim=1).mean() for C2 in C2s])
+
     loss = 0
-    loss += loss_pos_matrix_random_sampling(-Contraction - epsilon * torch.eye(Contraction.shape[-1]).unsqueeze(0).type(x.type()))
-    loss += loss_pos_matrix_random_sampling(-C1_LHS_1 - epsilon * torch.eye(C1_LHS_1.shape[-1]).unsqueeze(0).type(x.type()))
-    loss += loss_pos_matrix_random_sampling(args.w_ub * torch.eye(W.shape[-1]).unsqueeze(0).type(x.type()) - W)
+    loss += loss_pos_matrix_eigen_values(-Contraction - epsilon * torch.eye(Contraction.shape[-1]).unsqueeze(0).type(x.type()))
+    loss += loss_pos_matrix_eigen_values(-C1_LHS_1 - epsilon * torch.eye(C1_LHS_1.shape[-1]).unsqueeze(0).type(x.type()))
+    loss += loss_pos_matrix_eigen_values(args.w_ub * torch.eye(W.shape[-1]).unsqueeze(0).type(x.type()) - W)
     loss += 1. * sum([1.*(C2**2).reshape(bs,-1).sum(dim=1).mean() for C2 in C2s])
-    
-    # Add a penalty for control inputs larger than 3
-    control_penalty = torch.relu(u.abs() - 10).sum(dim=1).mean()
+
+    # Add a penalty for control inputs larger than the constraints
+    control_penalty = torch.relu(u.abs() - control_constraint.view(1, -1, 1)).sum(dim=1).mean()
     # loss += 1. * control_penalty
 
     if verbose:
-        print(torch.symeig(Contraction)[0].min(dim=1)[0].mean(), torch.symeig(Contraction)[0].max(dim=1)[0].mean(), torch.symeig(Contraction)[0].mean())
+        print(torch.linalg.eigvalsh(Contraction, UPLO='L').min(dim=1)[0].mean(), torch.linalg.eigvalsh(Contraction, UPLO='L').max(dim=1)[0].mean(), torch.linalg.eigvalsh(Contraction, UPLO='L').mean())
     if acc:
         return loss, ((torch.linalg.eigvalsh(Contraction, UPLO='L') >= 0).sum(dim=1) == 0).cpu().detach().numpy(), ((torch.linalg.eigvalsh(C1_LHS_1, UPLO='L') >= 0).sum(dim=1) == 0).cpu().detach().numpy(), sum([1.*(C2**2).reshape(bs,-1).sum(dim=1).mean() for C2 in C2s]).item(), control_penalty.item()
     else:
@@ -278,6 +290,10 @@ def adjust_learning_rate(optimizer, epoch):
     for param_group in optimizer.param_groups:
         param_group['lr'] = lr
 
+def adjust_beta(epoch):
+    """Sets the beta to the initial beta multiplyed by 2 by every args.lr_step epochs"""
+    beta = args.beta * (2 ** (epoch // args.penalty_step))
+    return beta
 
 start_epoch = 0
 if args.resume is not None:
@@ -294,6 +310,7 @@ if args.resume is not None:
 
 for epoch in range(start_epoch, args.epochs):
     adjust_learning_rate(optimizer, epoch)
+    beta = adjust_beta(epoch)
     loss, _, _, _, _ = trainval(X_tr, train=True, _lambda=args._lambda, acc=False, detach=True if epoch < args.lr_step else False)
     print("Training loss: ", loss)
     loss, p1, p2, l3, c4 = trainval(X_te, train=False, _lambda=0., acc=True, detach=False)

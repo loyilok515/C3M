@@ -4,7 +4,7 @@ from torch.autograd import grad
 import numpy as np
 
 effective_dim_start = 1
-effective_dim_end = 2
+effective_dim_end = 3
 
 class U_FUNC(nn.Module):
     """docstring for U_FUNC."""
@@ -27,7 +27,8 @@ class U_FUNC(nn.Module):
 
         w1_xe = self.model_u_w1(torch.cat([x,xe],dim=1).squeeze(-1)).reshape(bs, self.num_dim_control, -1)
         w1_x0 = self.model_u_w1(torch.cat([x,torch.zeros(xe.shape).type(xe.type())],dim=1).squeeze(-1)).reshape(bs, self.num_dim_control, -1)
-        u = 3*torch.tanh(w1_xe - w1_x0) + uref
+        #u = 3*torch.tanh(w1_xe - w1_x0) + uref
+        u = w1_xe - w1_x0 + uref
 
         return u
 
