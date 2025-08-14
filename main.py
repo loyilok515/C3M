@@ -1,6 +1,7 @@
 import torch
 from torch.autograd import grad
 import torch.nn.functional as F
+from torch.func import jvp
 
 import importlib
 import numpy as np
@@ -14,26 +15,26 @@ sys.path.append('configs')
 sys.path.append('models')
 import argparse
 
-np.random.seed(1024)
+np.random.seed(4096)
 
 parser = argparse.ArgumentParser(description="")
 parser.add_argument('--task', type=str,
                         default='CAR', help='Name of the model.')
 parser.add_argument('--no_cuda', dest='use_cuda', action='store_false', help='Disable cuda.')
 parser.set_defaults(use_cuda=True)
-parser.add_argument('--bs', type=int, default=512, help='Batch size.')
-parser.add_argument('--num_train', type=int, default=512*32, help='Number of samples for training.') # 1024 * 64
-parser.add_argument('--num_test', type=int, default=512*8, help='Number of samples for testing.') # 1024 * 16
+parser.add_argument('--bs', type=int, default=4096, help='Batch size.')
+parser.add_argument('--num_train', type=int, default=4096*512, help='Number of samples for training.')
+parser.add_argument('--num_test', type=int, default=4096*128, help='Number of samples for testing.')
 parser.add_argument('--lr', dest='learning_rate', type=float, default=0.001, help='Base learning rate.')
 parser.add_argument('--epochs', type=int, default=15, help='Number of training epochs.')
 parser.add_argument('--lr_step', type=int, default=5, help='')
 parser.add_argument('--lambda', type=float, dest='_lambda', default=0.5, help='Convergence rate: lambda')
-parser.add_argument('--w_ub', type=float, default=10, help='Upper bound of the eigenvalue of the dual metric.')
-parser.add_argument('--w_lb', type=float, default=0.1, help='Lower bound of the eigenvalue of the dual metric.')
+parser.add_argument('--w_ub', type=float, default=10, help='Upper bound of the eigenvalue of the dual metric.') # Original: 10
+parser.add_argument('--w_lb', type=float, default=0.1, help='Lower bound of the eigenvalue of the dual metric.') # Original: 0.1
 parser.add_argument('--log', type=str, help='Path to a directory for storing the log.')
 parser.add_argument('--resume', type=str, default=None, help='Path to checkpoint to resume from.')
 parser.add_argument('--beta', type=int, default=1, help='Penalty coefficient.')
-parser.add_argument('--penalty_step', type=int, default=5, help='')
+parser.add_argument('--penalty_step', type=int, default=5, help='Penalty step')
 
 args = parser.parse_args()
 
@@ -53,6 +54,12 @@ U_MAX = config.UREF_MAX
 XE_MIN = config.XE_MIN
 XE_MAX = config.XE_MAX
 
+# Get control bounds from config if available
+if hasattr(config, 'f_bound'):
+    f_bound = config.f_bound
+else:
+    f_bound = 3.0  # default fallback
+
 system = importlib.import_module('system_'+args.task)
 f_func = system.f_func
 B_func = system.B_func
@@ -64,7 +71,7 @@ if hasattr(system, 'Bbot_func'):
 model = importlib.import_module('model_'+args.task)
 get_model = model.get_model
 
-control_constraint = torch.tensor([2.0, 2.0, 3.0, 2.0])
+control_constraint = torch.tensor([f_bound] * num_dim_control)  # Use f_bound from config for all controls
 if args.use_cuda:
     control_constraint = control_constraint.cuda()
 
@@ -73,7 +80,7 @@ model_W, model_Wbot, model_u_w1, model_u_w2, W_func, u_func = get_model(num_dim_
 # constructing datasets
 def sample_xef():
     return (X_MAX-X_MIN) * np.random.rand(num_dim_x, 1) + X_MIN
-    # return X_REF
+    #return X_REF
 
 def sample_x(xref):
     xe = (XE_MAX-XE_MIN) * np.random.rand(num_dim_x, 1) + XE_MIN
@@ -183,37 +190,40 @@ def forward(x, xref, uref, _lambda, verbose=False, acc=False, detach=False):
 
     A = DfDx + sum([u[:, i, 0].unsqueeze(-1).unsqueeze(-1) * DBDx[:, :, :, i] for i in range(num_dim_control)])
     dot_x = f + B.matmul(u)
-    dot_M = weighted_gradients(M, dot_x, x, detach=detach) # DMDt
-    dot_W = weighted_gradients(W, dot_x, x, detach=detach) # DWDt
+    #dot_M = weighted_gradients(M, dot_x, x, detach=detach) # DMDt
+    dot_M = jvp(lambda x: W_func(x).inverse(), (x,), (dot_x,))[1]  # DMDt
+    #dot_W = weighted_gradients(W, dot_x, x, detach=detach) # DWDt
     if detach:
         Contraction = dot_M + (A + B.matmul(K)).transpose(1,2).matmul(M.detach()) + M.detach().matmul(A + B.matmul(K)) + 2 * _lambda * M.detach()
     else:
         Contraction = dot_M + (A + B.matmul(K)).transpose(1,2).matmul(M) + M.matmul(A + B.matmul(K)) + 2 * _lambda * M
 
     # C1
-    C1_inner = - weighted_gradients(W, f, x) + DfDx.matmul(W) + W.matmul(DfDx.transpose(1,2)) + 2 * _lambda * W
+    #C1_inner = - weighted_gradients(W, f, x) + DfDx.matmul(W) + W.matmul(DfDx.transpose(1,2)) + 2 * _lambda * W
+    C1_inner = - jvp(W_func, (x,), (f,))[1] + DfDx.matmul(W) + W.matmul(DfDx.transpose(1,2)) + 2 * _lambda * W
     C1_LHS_1 = _Bbot.transpose(1,2).matmul(C1_inner).matmul(_Bbot) # this has to be a negative definite matrix
 
     # C2
     C2_inners = []
     C2s = []
     for j in range(num_dim_control):
-        C2_inner = weighted_gradients(W, B[:,:,j].unsqueeze(-1), x) - (DBDx[:,:,:,j].matmul(W) + W.matmul(DBDx[:,:,:,j].transpose(1,2)))
+        #C2_inner = weighted_gradients(W, B[:,:,j].unsqueeze(-1), x) - (DBDx[:,:,:,j].matmul(W) + W.matmul(DBDx[:,:,:,j].transpose(1,2)))
+        C2_inner = jvp(W_func, (x,), (B[:,:,j].unsqueeze(-1),))[1] - (DBDx[:,:,:,j].matmul(W) + W.matmul(DBDx[:,:,:,j].transpose(1,2)))
         C2 = _Bbot.transpose(1,2).matmul(C2_inner).matmul(_Bbot)
         C2_inners.append(C2_inner)
         C2s.append(C2)
 
-    #loss = 0
-    #loss += loss_pos_matrix_random_sampling(-Contraction - epsilon * torch.eye(Contraction.shape[-1]).unsqueeze(0).type(x.type()))
-    #loss += loss_pos_matrix_random_sampling(-C1_LHS_1 - epsilon * torch.eye(C1_LHS_1.shape[-1]).unsqueeze(0).type(x.type()))
-    #loss += loss_pos_matrix_random_sampling(args.w_ub * torch.eye(W.shape[-1]).unsqueeze(0).type(x.type()) - W)
-    #loss += 1. * sum([1.*(C2**2).reshape(bs,-1).sum(dim=1).mean() for C2 in C2s])
-
     loss = 0
-    loss += loss_pos_matrix_eigen_values(-Contraction - epsilon * torch.eye(Contraction.shape[-1]).unsqueeze(0).type(x.type()))
-    loss += loss_pos_matrix_eigen_values(-C1_LHS_1 - epsilon * torch.eye(C1_LHS_1.shape[-1]).unsqueeze(0).type(x.type()))
-    loss += loss_pos_matrix_eigen_values(args.w_ub * torch.eye(W.shape[-1]).unsqueeze(0).type(x.type()) - W)
+    loss += loss_pos_matrix_random_sampling(-Contraction - epsilon * torch.eye(Contraction.shape[-1]).unsqueeze(0).type(x.type()))
+    loss += loss_pos_matrix_random_sampling(-C1_LHS_1 - epsilon * torch.eye(C1_LHS_1.shape[-1]).unsqueeze(0).type(x.type()))
+    loss += loss_pos_matrix_random_sampling(args.w_ub * torch.eye(W.shape[-1]).unsqueeze(0).type(x.type()) - W)
     loss += 1. * sum([1.*(C2**2).reshape(bs,-1).sum(dim=1).mean() for C2 in C2s])
+
+    #loss = 0
+    #loss += loss_pos_matrix_eigen_values(-Contraction - epsilon * torch.eye(Contraction.shape[-1]).unsqueeze(0).type(x.type()))
+    #loss += loss_pos_matrix_eigen_values(-C1_LHS_1 - epsilon * torch.eye(C1_LHS_1.shape[-1]).unsqueeze(0).type(x.type()))
+    #loss += loss_pos_matrix_eigen_values(args.w_ub * torch.eye(W.shape[-1]).unsqueeze(0).type(x.type()) - W)
+    #loss += 1. * sum([1.*(C2**2).reshape(bs,-1).sum(dim=1).mean() for C2 in C2s])
 
     # Add a penalty for control inputs larger than the constraints
     control_penalty = torch.relu(u.abs() - control_constraint.view(1, -1, 1)).sum(dim=1).mean()

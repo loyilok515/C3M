@@ -41,7 +41,7 @@ parser.add_argument('--plot_type', type=str, default='2D')
 parser.add_argument('--plot_dims', nargs='+', type=int, default=[0,1])
 parser.add_argument('--nTraj', type=int, default=10)
 parser.add_argument('--seed', type=int, default=0)
-parser.add_argument('--sigma', type=float, default=0.)
+parser.add_argument('--sigma', type=float, default=0.01) # 0.08 TESTING
 parser.add_argument('--save_path', type=str, default=None, help="Path to save the plot image")
 parser.add_argument('--plot_groups', action='store_true', help="Plot predefined groups separately")
 parser.add_argument('--show_units', action='store_true', help="Show units on axes")
@@ -193,7 +193,7 @@ if __name__ == '__main__':
             plt.ylabel("Error" if args.show_units else "error")
         elif args.plot_type=='control':
             for i in range(num_dim_control):
-                plt.plot(t, [u[i,0] for u in ustar], 'k')
+                plt.plot(t, [u[i,0] for u in ustar], 'k--')
             plt.xlabel("Time (s)" if args.show_units else "t")
             plt.ylabel("Control (N)" if args.show_units else "u")
         

@@ -31,7 +31,7 @@ X_INIT_MAX = np.array([0., 0., 0., 0., 0., 1.5, 0., 0., 1., 0., 0., 0., 0., 0., 
 XE_INIT_MIN = np.array([-0.2, -0.2, -0.2, -0.05, -0.05, -0.1, -0.05, -0.05, -0.2, -0.2, -0.2, -0.05, -0.05, -0.05, -0.05, -0.05])  # For state reversal
 XE_INIT_MAX = np.array([0.2, 0.2, 0.2, 0.05, 0.05, 0.1, 0.05, 0.05, 0.2, 0.2, 0.2, 0.05, 0.05, 0.05, 0.05, 0.05])  # For state reversal
 
-time_bound = 46.
+time_bound = 66.
 time_step = 0.03
 t = np.arange(0, time_bound, time_step)
 
