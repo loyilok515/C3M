@@ -3,7 +3,7 @@ import math
 from utils import temp_seed
 
 # Control bounds (force limits for each quadrotor) - increased for better control authority
-f_bound = 1.0
+f_bound = 6.0
 
 # Cable projection constraint - sqrt(r_j_proj^2 + r_j_proj^2) must be less than 0.83
 r_j_proj_x = 0.6
@@ -130,7 +130,7 @@ XE_INIT_MAX = np.array([
 ])
 
 # Simulation parameters
-time_bound = 36.
+time_bound = 36
 time_step = 0.03
 t = np.arange(0, time_bound, time_step)
 

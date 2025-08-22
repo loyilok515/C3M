@@ -5,6 +5,7 @@ import numpy as np
 num_dim_x = 24
 num_dim_control = 9
 
+
 # Physical parameters
 g = 9.81
 m_p = 1.3  # mass of the payload
@@ -19,14 +20,6 @@ t = torch.tensor([
     [-0.5425, -0.9396, 0],
     [-0.5425, 0.9396, 0]
 ]).T
-
-
-def check_nan(tensor, name=""):
-    """Simple NaN detection"""
-    if torch.isnan(tensor).any():
-        print(f"NaN detected in {name}")
-        return True
-    return False
 
 
 def get_R(phi, theta, psi):
@@ -68,7 +61,6 @@ def get_R(phi, theta, psi):
 def get_Z(r, l):
     r_dot_product = torch.bmm(r.transpose(1, 2), r)
     Z = torch.sqrt(l**2 - r_dot_product)
-    check_nan(Z, "Z")
     return Z
 
 
@@ -104,10 +96,6 @@ def skew_symmetric(v):
 def f_func(x):
     """System dynamics"""
     bs = x.shape[0]
-    
-    # Early exit if input contains NaN to prevent cascade
-    if torch.isnan(x).any():
-        print("ERROR: Input state vector contains NaN! Check initial conditions or integration routine.")
     
     # Extract states
     x_p_x, x_p_y, x_p_z, phi, theta, psi = [x[:, i, 0] for i in range(6)]
@@ -156,7 +144,7 @@ def f_func(x):
     # Rotation matrix
     R = get_R(phi, theta, psi)  # (bs, 3, 3)
     R_T = R.transpose(1, 2)  # (bs, 3, 3)
-    
+
     # Cable matrices
     B_1 = get_B(r_1, l[0])  # (bs, 3, 2)
     B_2 = get_B(r_2, l[1])  # (bs, 3, 2)
@@ -169,7 +157,7 @@ def f_func(x):
     B_1_dot = get_B_dot(r_1, v_q1, l[0])
     B_2_dot = get_B_dot(r_2, v_q2, l[1])
     B_3_dot = get_B_dot(r_3, v_q3, l[2])
-    
+
     # Skew symmetric matrices for tether points
     t_expanded = t.unsqueeze(0).expand(bs, -1, -1).unsqueeze(-1).type(x.type())  # (bs, 3, 3, 1)
     t_1_skew = skew_symmetric(t_expanded[:, :, 0, :])  # (bs, 3, 3)
@@ -263,7 +251,7 @@ def f_func(x):
     ], dim=1)
     
     # Gravity forces - NED convention: gravity is positive in Down direction
-    g_I = torch.tensor([0, 0, g]).view(1, 3, 1).expand(bs, 3, 1).type(x.type())
+    g_I = torch.tensor([0, 0, -g]).view(1, 3, 1).expand(bs, 3, 1).type(x.type())
     
     # Upper part: no direct gravity effect on kinematic states
     zeros_61 = torch.zeros(bs, 6, 1).type(x.type())
@@ -281,13 +269,13 @@ def f_func(x):
     f = torch.zeros(bs, num_dim_x, 1).type(x.type())
     
     # Kinematic equations (upper 12 states)
+    motion_vel = torch.cat([v_p, omega_p, v_q1, v_q2, v_q3], dim=1)  # (bs, 12, 1)
     vel = torch.cat([v_p, euler_dot_p, v_q1, v_q2, v_q3], dim=1)  # (bs, 12, 1)
     f[:, 0:12, 0] = vel.squeeze(-1)
     
     # Dynamic equations (lower 12 states)
-    dynamics_term = torch.linalg.solve(M, F_g - torch.bmm(C, vel))
+    dynamics_term = torch.linalg.solve(M, F_g - torch.bmm(C, motion_vel))
     f[:, 12:24, 0] = dynamics_term.squeeze(-1)
-    
     return f
 
 
@@ -373,7 +361,6 @@ def B_func(x):
     # B matrix: control input effect on full state
     control_effect = torch.linalg.solve(M, H)
     B = torch.cat([torch.zeros(bs, 12, num_dim_control).type(x.type()), control_effect], dim=1)
-
     return B
 
 

@@ -22,13 +22,13 @@ parser.add_argument('--task', type=str,
                         default='CAR', help='Name of the model.')
 parser.add_argument('--no_cuda', dest='use_cuda', action='store_false', help='Disable cuda.')
 parser.set_defaults(use_cuda=True)
-parser.add_argument('--bs', type=int, default=4096, help='Batch size.')
-parser.add_argument('--num_train', type=int, default=4096*512, help='Number of samples for training.')
-parser.add_argument('--num_test', type=int, default=4096*128, help='Number of samples for testing.')
+parser.add_argument('--bs', type=int, default=512, help='Batch size.')
+parser.add_argument('--num_train', type=int, default=512*64, help='Number of samples for training.')
+parser.add_argument('--num_test', type=int, default=512*16, help='Number of samples for testing.')
 parser.add_argument('--lr', dest='learning_rate', type=float, default=0.001, help='Base learning rate.')
-parser.add_argument('--epochs', type=int, default=15, help='Number of training epochs.')
-parser.add_argument('--lr_step', type=int, default=5, help='')
-parser.add_argument('--lambda', type=float, dest='_lambda', default=0.5, help='Convergence rate: lambda')
+parser.add_argument('--epochs', type=int, default=30, help='Number of training epochs.')
+parser.add_argument('--lr_step', type=int, default=10, help='')
+parser.add_argument('--lambda', type=float, dest='_lambda', default=0.5, help='Convergence rate: lambda') # Original: 0.5
 parser.add_argument('--w_ub', type=float, default=10, help='Upper bound of the eigenvalue of the dual metric.') # Original: 10
 parser.add_argument('--w_lb', type=float, default=0.1, help='Lower bound of the eigenvalue of the dual metric.') # Original: 0.1
 parser.add_argument('--log', type=str, help='Path to a directory for storing the log.')
@@ -150,8 +150,8 @@ def weighted_gradients(W, v, x, detach=False):
     else:
         return (Jacobian_Matrix(W, x) * v.view(bs, 1, 1, -1)).sum(dim=3)
 
-K = 1024
-# K = 4096  # For more states?
+K = 1024 # For Slung payload
+#K = 4096  # For more states?
 def loss_pos_matrix_random_sampling(A):
     # A: bs x d x d
     # z: K x d

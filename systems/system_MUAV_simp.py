@@ -1,0 +1,216 @@
+import torch
+import math
+import numpy as np
+
+num_dim_x = 14
+num_dim_control = 6
+
+
+# Physical parameters
+g = 9.81
+m_p = 1.3  # mass of the payload
+m_q = [1.5, 1.5]  # mass of the quadrotors
+l = [0.98, 0.98]  # cable lengths
+theta = torch.deg2rad(torch.tensor(15.0))  # 15 degrees converted to radians
+
+
+def get_Z(r, l):
+    r_dot_product = torch.bmm(r.transpose(1, 2), r)
+    Z = torch.sqrt(l**2 - r_dot_product)
+    return Z
+
+
+def get_B(r, l):
+    bs = r.shape[0]
+    Z = get_Z(r, l)
+    I2 = torch.eye(2).repeat(bs, 1, 1).type(r.type())
+    B = torch.cat([I2, -r.transpose(1, 2)/Z], dim=1)
+    return B
+
+
+def get_B_dot(r, v, l):
+    bs = r.shape[0]
+    O2 = torch.zeros(bs, 2, 2).type(r.type())
+    Z = get_Z(r, l)
+    r_T = r.transpose(1, 2)
+    v_T = v.transpose(1, 2)
+    B_dot = torch.cat([O2, -(Z ** 2 * v_T + torch.bmm(r_T, v) * r_T)/(Z ** 3)], dim=1)
+    return B_dot
+
+
+def f_func(x):
+    """System dynamics"""
+    bs = x.shape[0]
+    
+    # Extract states
+    x_p_x, x_p_y, x_p_z, r_1_x, r_1_y, r_2_x, r_2_y = [x[:, i, 0] for i in range(7)]         # Payload position and cable projections
+    v_p_x, v_p_y, v_p_z, v_q1_x, v_q1_y, v_q2_x, v_q2_y = [x[:, i, 0] for i in range(7, 14)]  # Payload and cable velocities
+
+    # State vectors
+    x_p = torch.stack([x_p_x, x_p_y, x_p_z], dim=1).unsqueeze(-1)  # (bs, 3, 1)
+    v_p = torch.stack([v_p_x, v_p_y, v_p_z], dim=1).unsqueeze(-1)  # (bs, 3, 1)
+    
+    # Cable vectors
+    r_1 = torch.stack([r_1_x, r_1_y], dim=1).unsqueeze(-1)  # (bs, 2, 1)
+    r_2 = torch.stack([r_2_x, r_2_y], dim=1).unsqueeze(-1)  # (bs, 2, 1)
+
+    v_q1 = torch.stack([v_q1_x, v_q1_y], dim=1).unsqueeze(-1)  # (bs, 2, 1)
+    v_q2 = torch.stack([v_q2_x, v_q2_y], dim=1).unsqueeze(-1)  # (bs, 2, 1)
+    
+    # Cable matrices
+    B_1 = get_B(r_1, l[0])  # (bs, 3, 2)
+    B_2 = get_B(r_2, l[1])  # (bs, 3, 2)
+    
+    B_1_T = B_1.transpose(1, 2)  # (bs, 2, 3)
+    B_2_T = B_2.transpose(1, 2)  # (bs, 2, 3)
+    
+    B_1_dot = get_B_dot(r_1, v_q1, l[0])
+    B_2_dot = get_B_dot(r_2, v_q2, l[1])
+    
+    # Mass matrix M (7x7)
+    M = torch.zeros(bs, 7, 7).type(x.type())
+
+    M11 = (m_p + sum(m_q)) * torch.eye(3).repeat(bs, 1, 1).type(x.type())
+    M12 = m_q[0] * B_1
+    M13 = m_q[1] * B_2
+    M22 = m_q[0] * torch.bmm(B_1_T, B_1)
+    M33 = m_q[1] * torch.bmm(B_2_T, B_2)
+
+    zeros_22 = torch.zeros(bs, 2, 2).type(x.type())
+    
+    M = torch.cat([
+        torch.cat([M11, M12, M13], dim=2),
+        torch.cat([M12.transpose(1, 2), M22, zeros_22], dim=2),
+        torch.cat([M13.transpose(1, 2), zeros_22, M33], dim=2)
+    ], dim=1)
+
+    # Coriolis matrix C
+    C = torch.zeros(bs, 7, 7).type(x.type())
+    zeros_33 = torch.zeros(bs, 3, 3).type(x.type())
+    zeros_23 = torch.zeros(bs, 2, 3).type(x.type())
+    zeros_22 = torch.zeros(bs, 2, 2).type(x.type())
+    
+    # C matrix components
+    C12 = m_q[0] * B_1_dot
+    C13 = m_q[1] * B_2_dot
+    C22 = m_q[0] * torch.bmm(B_1_T, B_1_dot) 
+    C33 = m_q[1] * torch.bmm(B_2_T, B_2_dot)
+
+    C = torch.cat([
+        torch.cat([zeros_33, C12, C13], dim=2),
+        torch.cat([zeros_23, C22, zeros_22], dim=2),
+        torch.cat([zeros_23, zeros_22, C33], dim=2)
+    ], dim=1)
+    
+    # Gravity forces
+    g_I = torch.tensor([0, 0, -g]).view(1, 3, 1).expand(bs, 3, 1).type(x.type())
+
+    # Balance the gravity forces with an angle theta
+    G_balance_1 = torch.tensor([0, torch.tan(theta), 1]).view(1, 3, 1).expand(bs, 3, 1).type(x.type())
+    G_balance_2 = torch.tensor([0, -torch.tan(theta), 1]).view(1, 3, 1).expand(bs, 3, 1).type(x.type())
+
+    G1 = torch.zeros(bs, 3, 1).type(x.type())
+    G2 = 0.5 * m_p * g * torch.bmm(B_1_T, G_balance_1)
+    G3 = 0.5 * m_p * g * torch.bmm(B_2_T, G_balance_2)
+
+    F_g = torch.cat([G1, G2, G3], dim=1)
+    
+    # Dynamics
+    f = torch.zeros(bs, num_dim_x, 1).type(x.type())
+    
+    # Kinematic equations (upper 14 states)
+    vel = torch.cat([v_p, v_q1, v_q2], dim=1)
+    f[:, 0:7, 0] = vel.squeeze(-1)
+    
+    # Dynamic equations (lower 12 states)
+    dynamics_term = torch.linalg.solve(M, F_g - torch.bmm(C, vel))
+    f[:, 7:14, 0] = dynamics_term.squeeze(-1)
+    return f
+
+
+def DfDx_func(x):
+    raise NotImplemented('NotImplemented')
+
+
+def B_func(x):
+    """Control input matrix (equivalent to gx from original class)"""
+    bs = x.shape[0]
+    
+    # Extract states
+    x_p_x, x_p_y, x_p_z, r_1_x, r_1_y, r_2_x, r_2_y = [x[:, i, 0] for i in range(7)]         # Payload position and cable projections
+    v_p_x, v_p_y, v_p_z, v_q1_x, v_q1_y, v_q2_x, v_q2_y = [x[:, i, 0] for i in range(7, 14)]  # Payload and cable velocities
+
+    # State vectors
+    x_p = torch.stack([x_p_x, x_p_y, x_p_z], dim=1).unsqueeze(-1)  # (bs, 3, 1)
+    v_p = torch.stack([v_p_x, v_p_y, v_p_z], dim=1).unsqueeze(-1)  # (bs, 3, 1)
+    
+    # Cable vectors
+    r_1 = torch.stack([r_1_x, r_1_y], dim=1).unsqueeze(-1)  # (bs, 2, 1)
+    r_2 = torch.stack([r_2_x, r_2_y], dim=1).unsqueeze(-1)  # (bs, 2, 1)
+
+    v_q1 = torch.stack([v_q1_x, v_q1_y], dim=1).unsqueeze(-1)  # (bs, 2, 1)
+    v_q2 = torch.stack([v_q2_x, v_q2_y], dim=1).unsqueeze(-1)  # (bs, 2, 1)
+    
+    # Cable matrices
+    B_1 = get_B(r_1, l[0])  # (bs, 3, 2)
+    B_2 = get_B(r_2, l[1])  # (bs, 3, 2)
+    
+    B_1_T = B_1.transpose(1, 2)  # (bs, 2, 3)
+    B_2_T = B_2.transpose(1, 2)  # (bs, 2, 3)
+    
+    B_1_dot = get_B_dot(r_1, v_q1, l[0])
+    B_2_dot = get_B_dot(r_2, v_q2, l[1])
+    
+    # Mass matrix M (7x7)
+    M = torch.zeros(bs, 7, 7).type(x.type())
+
+    M11 = (m_p + sum(m_q)) * torch.eye(3).repeat(bs, 1, 1).type(x.type())
+    M12 = m_q[0] * B_1
+    M13 = m_q[1] * B_2
+    M22 = m_q[0] * torch.bmm(B_1_T, B_1)
+    M33 = m_q[1] * torch.bmm(B_2_T, B_2)
+
+    zeros_22 = torch.zeros(bs, 2, 2).type(x.type())
+    
+    M = torch.cat([
+        torch.cat([M11, M12, M13], dim=2),
+        torch.cat([M12.transpose(1, 2), M22, zeros_22], dim=2),
+        torch.cat([M13.transpose(1, 2), zeros_22, M33], dim=2)
+    ], dim=1)
+
+    # Control input matrix H (7 x 6)
+    H = torch.zeros(bs, 7, 6).type(x.type())
+
+    H[:, 0:3, 0:3] = torch.eye(3).unsqueeze(0).expand(bs, -1, -1).type(x.type())
+    H[:, 0:3, 3:6] = torch.eye(3).unsqueeze(0).expand(bs, -1, -1).type(x.type())
+    H[:, 3:5, 0:3] = B_1_T
+    H[:, 5:7, 3:6] = B_2_T
+
+    # B matrix: control input effect on full state
+    control_effect = torch.linalg.solve(M, H)
+    B = torch.cat([torch.zeros(bs, 7, num_dim_control).type(x.type()), control_effect], dim=1)
+    return B
+
+
+def DBDx_func(x):
+    raise NotImplemented('NotImplemented')
+
+
+def Bbot_func(B):
+    # Compute Bbot
+    bs = B.shape[0]
+    # For this system, Bbot should always be (num_dim_x - num_dim_control) columns
+    null_space_dim = num_dim_x - num_dim_control  # Should be 14 - 6 = 8
+    
+    Bbot = torch.zeros(bs, num_dim_x, null_space_dim).type(B.type())
+    
+    for i in range(bs):
+        gi = B[i]  # num_dim_x x num_dim_control
+        # SVD: Bi = U S Vh
+        U, S, Vh = torch.linalg.svd(gi, full_matrices=True)
+        
+        # Always take the last (n-m) columns of U for the null space
+        # This is the orthogonal complement to the range of B
+        Bbot[i] = U[:, num_dim_control:]
+    
+    return Bbot

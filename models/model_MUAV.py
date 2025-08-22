@@ -76,7 +76,9 @@ def get_model(num_dim_x, num_dim_control, w_lb, use_cuda=False):
         torch.nn.Linear(128, c*num_dim_x, bias=True))
 
     model_u_w2 = torch.nn.Sequential(
-        torch.nn.Linear(2*dim, 256, bias=True),
+        torch.nn.Linear(2*dim, 512, bias=True),
+        torch.nn.Tanh(),
+        torch.nn.Linear(512, 256, bias=True),
         torch.nn.Tanh(),
         torch.nn.Linear(256, 128, bias=True),
         torch.nn.Tanh(),
