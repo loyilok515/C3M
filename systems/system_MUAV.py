@@ -141,7 +141,6 @@ def f_func(x):
     v_q2 = torch.stack([v_q2_x, v_q2_y], dim=1).unsqueeze(-1)  # (bs, 2, 1)
     v_q3 = torch.stack([v_q3_x, v_q3_y], dim=1).unsqueeze(-1)  # (bs, 2, 1)
     
-    # Rotation matrix
     R = get_R(phi, theta, psi)  # (bs, 3, 3)
     R_T = R.transpose(1, 2)  # (bs, 3, 3)
 
@@ -301,6 +300,7 @@ def B_func(x):
     
     R = get_R(phi, theta, psi)
     R_T = R.transpose(1, 2)
+    
     
     # Recompute mass matrix for control allocation
     t_expanded = t.unsqueeze(0).expand(bs, -1, -1).unsqueeze(-1).type(x.type())

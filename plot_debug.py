@@ -33,11 +33,11 @@ bottom = 0.17  # the bottom of the subplots of the figure
 top = 0.925     # the top of the subplots of the figure
 
 # Parameters - modify these as needed
-task = 'MUAV_simp'  # Set your task here
-pretrained = 'log_MUAV_simp_constraint'  # Set your pretrained model path here
+task = 'MUAV_point_mass'  # Set your task here
+pretrained = 'log_MUAV_point_mass'  # Set your pretrained model path here
 plot_type = 'time'
-plot_dims = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
-nTraj = 10
+plot_dims = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
+nTraj = 5
 seed = 0
 sigma = 0.0
 save_path = None

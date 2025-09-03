@@ -4,11 +4,11 @@ from torch.autograd import grad
 import numpy as np
 
 # States that are used in the model
-effective_dim_start = 0
+effective_dim_start = 3
 effective_dim_end = 24
 
 # Control constraints (should match config_MUAV.py)
-f_bound = 3.0  # Force bound per quadrotor axis
+f_bound = 2.0  # Force bound per quadrotor axis
 
 # Control saturation factor - increased to avoid premature saturation
 saturation_factor = 0.5
@@ -48,41 +48,43 @@ def get_model(num_dim_x, num_dim_control, w_lb, use_cuda=False):
     dim = effective_dim_end - effective_dim_start
     
     model_Wbot = torch.nn.Sequential(
-        torch.nn.Linear(dim-num_dim_control, 512, bias=True),
+        torch.nn.Linear(dim-num_dim_control, 128, bias=True),
         torch.nn.Tanh(),
-        torch.nn.Linear(512, 256, bias=True),
+        torch.nn.Linear(128, 256, bias=True),
         torch.nn.Tanh(),
-        torch.nn.Linear(256, 128, bias=True),
+        torch.nn.Linear(256, 512, bias=True),
         torch.nn.Tanh(),
-        torch.nn.Linear(128, (num_dim_x-num_dim_control) ** 2, bias=False))
+        torch.nn.Linear(512, (num_dim_x-num_dim_control) ** 2, bias=False))
 
     model_W = torch.nn.Sequential(
-        torch.nn.Linear(dim, 512, bias=True),
+        torch.nn.Linear(dim, 128, bias=True),
         torch.nn.Tanh(),
-        torch.nn.Linear(512, 256, bias=True),
+        torch.nn.Linear(128, 256, bias=True),
         torch.nn.Tanh(),
-        torch.nn.Linear(256, 128, bias=True),
+        torch.nn.Linear(256, 512, bias=True),
         torch.nn.Tanh(),
-        torch.nn.Linear(128, num_dim_x * num_dim_x, bias=False))
+        torch.nn.Linear(512, num_dim_x * num_dim_x, bias=False))
 
     c = 3 * num_dim_x
     model_u_w1 = torch.nn.Sequential(
-        torch.nn.Linear(2*dim, 512, bias=True),
+        torch.nn.Linear(2*dim, 256, bias=True),
         torch.nn.Tanh(),
-        torch.nn.Linear(512, 256, bias=True),
+        torch.nn.Linear(256, 512, bias=True),
         torch.nn.Tanh(),
-        torch.nn.Linear(256, 128, bias=True),
+        torch.nn.Linear(512, 1024, bias=True),
         torch.nn.Tanh(),
-        torch.nn.Linear(128, c*num_dim_x, bias=True))
+        torch.nn.Linear(1024, 2048, bias=True),
+        torch.nn.Tanh(),
+        torch.nn.Linear(2048, c*num_dim_x, bias=True))
 
     model_u_w2 = torch.nn.Sequential(
-        torch.nn.Linear(2*dim, 512, bias=True),
+        torch.nn.Linear(2*dim, 256, bias=True),
         torch.nn.Tanh(),
-        torch.nn.Linear(512, 256, bias=True),
+        torch.nn.Linear(256, 512, bias=True),
         torch.nn.Tanh(),
-        torch.nn.Linear(256, 128, bias=True),
+        torch.nn.Linear(512, 1024, bias=True),
         torch.nn.Tanh(),
-        torch.nn.Linear(128, num_dim_control*c, bias=True))
+        torch.nn.Linear(1024, num_dim_control*c, bias=True))
 
     if use_cuda:
         model_W = model_W.cuda()

@@ -114,7 +114,7 @@ def f_func(x):
     G3 = 0.5 * m_p * g * torch.bmm(B_2_T, G_balance_2)
 
     F_g = torch.cat([G1, G2, G3], dim=1)
-    
+
     # Dynamics
     f = torch.zeros(bs, num_dim_x, 1).type(x.type())
     
@@ -198,19 +198,23 @@ def DBDx_func(x):
 
 def Bbot_func(B):
     # Compute Bbot
-    bs = B.shape[0]
-    # For this system, Bbot should always be (num_dim_x - num_dim_control) columns
-    null_space_dim = num_dim_x - num_dim_control  # Should be 14 - 6 = 8
-    
-    Bbot = torch.zeros(bs, num_dim_x, null_space_dim).type(B.type())
-    
-    for i in range(bs):
+    Bbot = []
+    for i in range(B.shape[0]):
         gi = B[i]  # num_dim_x x num_dim_control
         # SVD: Bi = U S Vh
         U, S, Vh = torch.linalg.svd(gi, full_matrices=True)
-        
-        # Always take the last (n-m) columns of U for the null space
-        # This is the orthogonal complement to the range of B
-        Bbot[i] = U[:, num_dim_control:]
-    
+        # Null space: columns of U corresponding to zero singular values
+        # For numerical stability, use a tolerance
+        tol = 1e-9
+        null_mask = S < tol
+        if null_mask.sum() == 0:
+            # If no exact zeros, take the last (n-m) columns of U
+            Bbot_i = U[:, num_dim_control:]
+        else:
+            print("Found exact zero singular values, using them for null space.")
+            Bbot_i = U[:, null_mask]
+            print("hi")
+        Bbot.append(Bbot_i)
+    # Stack to shape bs x n x (n-m)
+    Bbot = torch.stack(Bbot, dim=0).type(B.type())
     return Bbot

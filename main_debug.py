@@ -15,7 +15,7 @@ sys.path.append('configs')
 sys.path.append('models')
 
 # Parameters - modify these as needed
-task = 'MUAV_simp'
+task = 'MUAV_point_mass'
 use_cuda = True
 bs = 512
 num_train = 512*64
@@ -26,7 +26,7 @@ lr_step = 10
 _lambda = 0.5
 w_ub = 10
 w_lb = 0.1
-log = 'log_MUAV_simp_constraint'  # Set your log directory here
+log = 'log_MUAV_point_mass_f3'
 resume = None
 beta = 1
 penalty_step = 5
