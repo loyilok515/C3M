@@ -50,6 +50,10 @@ def get_model(num_dim_x, num_dim_control, w_lb, use_cuda = False):
         torch.nn.Tanh(),
         torch.nn.Linear(128, num_dim_control*c, bias=True))
 
+    device = torch.device("cuda" if use_cuda else "cpu")
+    param_alpha = torch.nn.Parameter(torch.tensor(1.5, device=device))
+    param_miu   = torch.nn.Parameter(torch.tensor(0.5, device=device))
+
     if use_cuda:
         model_W = model_W.cuda()
         model_Wbot = model_Wbot.cuda()
@@ -72,4 +76,4 @@ def get_model(num_dim_x, num_dim_control, w_lb, use_cuda = False):
 
     u_func = U_FUNC(model_u_w1, model_u_w2, num_dim_x, num_dim_control)
 
-    return model_W, model_Wbot, model_u_w1, model_u_w2, W_func, u_func
+    return model_W, model_Wbot, model_u_w1, model_u_w2, param_alpha, param_miu, W_func, u_func

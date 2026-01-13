@@ -10,7 +10,7 @@ def temp_seed(seed):
     finally:
         np.random.set_state(state)
 
-def EulerIntegrate(controller, f, B, xstar, ustar, xinit, t_max = 10, dt = 0.05, with_tracking = False, sigma = 0., noise_bound = None):
+def EulerIntegrate(controller, f, B, B_w, xstar, ustar, xinit, t_max = 10, dt = 0.05, with_tracking = False, w_MIN=None, w_MAX=None):
     t = np.arange(0, t_max, dt)
 
     trace = []
@@ -27,14 +27,13 @@ def EulerIntegrate(controller, f, B, xstar, ustar, xinit, t_max = 10, dt = 0.05,
             #  print(xcurr.reshape(-1), xstar[i].reshape(-1), ui.reshape(-1))
             pass
 
-        if not noise_bound:
-            noise_bound = 3 * sigma
-        noise = np.random.randn(*xcurr.shape) * sigma
-        noise[noise>noise_bound] = noise_bound
-        noise[noise<-noise_bound] = -noise_bound
-
-        dx = f(xcurr) + B(xcurr).dot(ui) + noise
-        xnext =  xcurr + dx*dt
+        if w_MIN is None:
+            dx = f(xcurr) + B(xcurr).dot(ui)
+        else:
+            noise = (w_MAX-w_MIN) * np.random.rand(w_MIN.shape[0], 1) + w_MIN
+            dx = f(xcurr) + B(xcurr).dot(ui) + B_w(xcurr).dot(noise)
+        
+        xnext = xcurr + dx*dt
         # xnext[xnext>100] = 100
         # xnext[xnext<-100] = -100
 

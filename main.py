@@ -32,6 +32,8 @@ parser.add_argument('--w_ub', type=float, default=10, help='Upper bound of the e
 parser.add_argument('--w_lb', type=float, default=0.1, help='Lower bound of the eigenvalue of the dual metric.')
 parser.add_argument('--log', type=str, help='Path to a directory for storing the log.')
 parser.add_argument('--resume', type=str, default=None, help='Path to checkpoint to resume from.')
+parser.add_argument('--alpha_lb', type=float, dest='alpha_lb', default=1.0, help='Noise to deviation gain')
+parser.add_argument('--miu_lb', type=float, dest='miu_lb', default=0.25, help='Tube radius: miu/lambda')
 
 args = parser.parse_args()
 
@@ -43,31 +45,36 @@ os.system('cp -r systems/ '+args.log)
 epsilon = args._lambda * 0.1
 
 config = importlib.import_module('config_'+args.task)
-X_REF = config.X_REF  # if have
 X_MIN = config.X_MIN
 X_MAX = config.X_MAX
 U_MIN = config.UREF_MIN
 U_MAX = config.UREF_MAX
 XE_MIN = config.XE_MIN
 XE_MAX = config.XE_MAX
+w_MIN = config.w_MIN
+w_MAX = config.w_MAX
 
 system = importlib.import_module('system_'+args.task)
 f_func = system.f_func
 B_func = system.B_func
+B_w_func = system.B_w_func
+C_func = system.C_func
+D_func = system.D_func
 num_dim_x = system.num_dim_x
 num_dim_control = system.num_dim_control
+num_dim_noise = system.num_dim_noise
+num_dim_z = system.num_dim_z
 if hasattr(system, 'Bbot_func'):
     Bbot_func = system.Bbot_func
 
 model = importlib.import_module('model_'+args.task)
 get_model = model.get_model
 
-model_W, model_Wbot, model_u_w1, model_u_w2, W_func, u_func = get_model(num_dim_x, num_dim_control, w_lb=args.w_lb, use_cuda=args.use_cuda)
+model_W, model_Wbot, model_u_w1, model_u_w2, param_alpha, param_miu, W_func, u_func = get_model(num_dim_x, num_dim_control, w_lb=args.w_lb, use_cuda=args.use_cuda)
 
 # constructing datasets
 def sample_xef():
     return (X_MAX-X_MIN) * np.random.rand(num_dim_x, 1) + X_MIN
-    # return X_REF
 
 def sample_x(xref):
     xe = (XE_MAX-XE_MIN) * np.random.rand(num_dim_x, 1) + XE_MIN
@@ -79,18 +86,22 @@ def sample_x(xref):
 def sample_uref():
     return (U_MAX-U_MIN) * np.random.rand(num_dim_control, 1) + U_MIN
 
+def sample_w():
+    return (w_MAX-w_MIN) * np.random.rand(num_dim_noise, 1) + w_MIN
+
 def sample_full():
     xref = sample_xef()
     uref = sample_uref()
     x = sample_x(xref)
-    return (x, xref, uref)
+    w = sample_w()
+    return (x, xref, uref, w)
 
 X_tr = [sample_full() for _ in range(args.num_train)]
 X_te = [sample_full() for _ in range(args.num_test)]
 
 if 'Bbot_func' not in locals():
-    def Bbot_func(x): # columns of Bbot forms a basis of the null space of B^T
-        bs = x.shape[0]
+    def Bbot_func(B): # columns of Bbot forms a basis of the null space of B^T
+        bs = B.shape[0]
         Bbot = torch.cat((torch.eye(num_dim_x-num_dim_control, num_dim_x-num_dim_control),
             torch.zeros(num_dim_control, num_dim_x-num_dim_control)), dim=0)
         if args.use_cuda:
@@ -159,32 +170,71 @@ def loss_pos_matrix_eigen_values(A):
     negative_eigv = eigv[negative_index]
     return negative_eigv.norm()
 
-def forward(x, xref, uref, _lambda, verbose=False, acc=False, detach=False):
+def forward(x, xref, uref, w, _lambda, verbose=False, acc=False, detach=False):
+
     # x: bs x n x 1
     bs = x.shape[0]
     W = W_func(x)
     M = torch.inverse(W)
     f = f_func(x)
     B = B_func(x)
+    B_w = B_w_func(x)
+    C = C_func(x)
+    D = D_func(x)
     DfDx = Jacobian(f, x)
     DBDx = torch.zeros(bs, num_dim_x, num_dim_x, num_dim_control).type(x.type())
     for i in range(num_dim_control):
         DBDx[:,:,:,i] = Jacobian(B[:,:,i].unsqueeze(-1), x)
-
+    DB_wDx = torch.zeros(bs, num_dim_x, num_dim_x, num_dim_noise).type(x.type())
     _Bbot = Bbot_func(B)
     # _Bbot = Bbot_func(x)  # Bbot: bs x n x (n-m)  # For usual training
     u = u_func(x, x - xref, uref) # u: bs x m x 1 # TODO: x - xref
     K = Jacobian(u, x)
 
-    A = DfDx + sum([u[:, i, 0].unsqueeze(-1).unsqueeze(-1) * DBDx[:, :, :, i] for i in range(num_dim_control)])
-    dot_x = f + B.matmul(u)
+    # compute RCCM parameters (force positive constants)
+    _alpha = F.softplus(param_alpha)
+    _miu = F.softplus(param_miu)
+
+    A = DfDx + sum([u[:, i, 0].unsqueeze(-1).unsqueeze(-1) * DBDx[:, :, :, i] for i in range(num_dim_control)]) + sum([w[:, i, 0].unsqueeze(-1).unsqueeze(-1) * DB_wDx[:, :, :, i] for i in range(num_dim_noise)])
+    dot_x = f + B.matmul(u) + B_w.matmul(w)
     dot_M = weighted_gradients(M, dot_x, x, detach=detach) # DMDt
     dot_W = weighted_gradients(W, dot_x, x, detach=detach) # DWDt
-    if detach:
-        Contraction = dot_M + (A + B.matmul(K)).transpose(1,2).matmul(M.detach()) + M.detach().matmul(A + B.matmul(K)) + 2 * _lambda * M.detach()
-    else:
-        Contraction = dot_M + (A + B.matmul(K)).transpose(1,2).matmul(M) + M.matmul(A + B.matmul(K)) + 2 * _lambda * M
 
+    if detach:
+        Contraction = dot_M + M.detach().matmul(A + B.matmul(K)) + (A + B.matmul(K)).transpose(1,2).matmul(M.detach()) + 2 * _lambda * M.detach()
+        Contraction_dual = - dot_W + (A + B.matmul(K)).matmul(W.detach()) + W.detach().matmul((A + B.matmul(K)).transpose(1,2)) + 2 * _lambda * W.detach()
+    else:
+        Contraction = dot_M + M.matmul(A + B.matmul(K)) + (A + B.matmul(K)).transpose(1,2).matmul(M) + 2 * _lambda * M
+        Contraction_dual = - dot_W + (A + B.matmul(K)).matmul(W) + W.matmul((A + B.matmul(K)).transpose(1,2)) + 2 * _lambda * W
+
+    RCCM_1_11 = Contraction_dual
+    RCCM_1_12 = B_w
+    RCCM_1_21 = B_w.transpose(1,2)
+    RCCM_1_22 = - _miu * torch.eye(num_dim_noise).repeat(bs, 1, 1).type(x.type())
+
+    RCCM_2_11 = 2 * _lambda * M # W
+    RCCM_2_21 = torch.zeros(bs, num_dim_noise, num_dim_x).type(x.type())
+    RCCM_2_22 = (_alpha - _miu) * torch.eye(num_dim_noise).repeat(bs, 1, 1).type(x.type())
+    RCCM_2_31 = (C + D.matmul(K))#.matmul(W)
+    RCCM_2_32 = torch.zeros(bs, (num_dim_z), num_dim_noise).type(x.type())
+    RCCM_2_33 = _alpha * torch.eye(num_dim_z).repeat(bs, 1, 1).type(x.type())
+    RCCM_2_12 = RCCM_2_21.transpose(1,2)
+    RCCM_2_13 = RCCM_2_31.transpose(1,2)
+    RCCM_2_23 = RCCM_2_32.transpose(1,2)   
+    
+    # RCCM_1 (Condition (15))
+    RCCM_1 = torch.cat([
+        torch.cat([RCCM_1_11, RCCM_1_12], dim=2),
+        torch.cat([RCCM_1_21, RCCM_1_22], dim=2)
+    ], dim=1)
+    
+    # RCCM_2 (Condition (16))
+    RCCM_2 = torch.cat([
+        torch.cat([RCCM_2_11, RCCM_2_12, RCCM_2_13], dim=2), 
+        torch.cat([RCCM_2_21, RCCM_2_22, RCCM_2_23], dim=2), 
+        torch.cat([RCCM_2_31, RCCM_2_32, RCCM_2_33], dim=2)
+    ], dim=1)
+    
     # C1
     C1_inner = - weighted_gradients(W, f, x) + DfDx.matmul(W) + W.matmul(DfDx.transpose(1,2)) + 2 * _lambda * W
     C1_LHS_1 = _Bbot.transpose(1,2).matmul(C1_inner).matmul(_Bbot) # this has to be a negative definite matrix
@@ -200,6 +250,8 @@ def forward(x, xref, uref, _lambda, verbose=False, acc=False, detach=False):
 
     loss = 0
     loss += loss_pos_matrix_random_sampling(-Contraction - epsilon * torch.eye(Contraction.shape[-1]).unsqueeze(0).type(x.type()))
+    loss += loss_pos_matrix_random_sampling(-RCCM_1 - epsilon * torch.eye(RCCM_1.shape[-1]).unsqueeze(0).type(x.type()))
+    loss += loss_pos_matrix_random_sampling(RCCM_2 - epsilon * torch.eye(RCCM_2.shape[-1]).unsqueeze(0).type(x.type()))
     loss += loss_pos_matrix_random_sampling(-C1_LHS_1 - epsilon * torch.eye(C1_LHS_1.shape[-1]).unsqueeze(0).type(x.type()))
     loss += loss_pos_matrix_random_sampling(args.w_ub * torch.eye(W.shape[-1]).unsqueeze(0).type(x.type()) - W)
     loss += 1. * sum([1.*(C2**2).reshape(bs,-1).sum(dim=1).mean() for C2 in C2s])
@@ -208,14 +260,24 @@ def forward(x, xref, uref, _lambda, verbose=False, acc=False, detach=False):
     control_penalty = torch.relu(u.abs() - 10).sum(dim=1).mean()
     # loss += 1. * control_penalty
 
-    if verbose:
-        print(torch.symeig(Contraction)[0].min(dim=1)[0].mean(), torch.symeig(Contraction)[0].max(dim=1)[0].mean(), torch.symeig(Contraction)[0].mean())
-    if acc:
-        return loss, ((torch.linalg.eigvalsh(Contraction, UPLO='L') >= 0).sum(dim=1) == 0).cpu().detach().numpy(), ((torch.linalg.eigvalsh(C1_LHS_1, UPLO='L') >= 0).sum(dim=1) == 0).cpu().detach().numpy(), sum([1.*(C2**2).reshape(bs,-1).sum(dim=1).mean() for C2 in C2s]).item(), control_penalty.item()
-    else:
-        return loss, None, None, None, None
+    # Add alpha penalty to minimize gain for disturbance
+    alpha_penalty = 1. * (_alpha - args.alpha_lb) ** 2
+    miu_penalty = 1. * torch.relu(_miu - _alpha)
+    loss += alpha_penalty
+    loss += miu_penalty
+    
 
-optimizer = torch.optim.Adam(list(model_W.parameters()) + list(model_Wbot.parameters()) + list(model_u_w1.parameters()) + list(model_u_w2.parameters()), lr=args.learning_rate)
+    if verbose:
+        print(torch.linalg.eigvalsh(Contraction).min(dim=1)[0].mean().item(), torch.linalg.eigvalsh(Contraction).max(dim=1)[0].mean().item(), torch.linalg.eigvalsh(Contraction).mean().item())
+        print(torch.linalg.eigvalsh(RCCM_1).min(dim=1)[0].mean().item(), torch.linalg.eigvalsh(RCCM_1).max(dim=1)[0].mean().item(), torch.linalg.eigvalsh(RCCM_1).mean().item())
+        print(torch.linalg.eigvalsh(RCCM_2).min(dim=1)[0].mean().item(), torch.linalg.eigvalsh(RCCM_2).max(dim=1)[0].mean().item(), torch.linalg.eigvalsh(RCCM_2).mean().item())
+
+    if acc:
+        return loss, ((torch.linalg.eigvalsh(Contraction, UPLO='L') >= 0).sum(dim=1) == 0).cpu().detach().numpy(), ((torch.linalg.eigvalsh(RCCM_1, UPLO='L') >= 0).sum(dim=1) == 0).cpu().detach().numpy(), ((torch.linalg.eigvalsh(RCCM_2, UPLO='L') <= 0).sum(dim=1) == 0).cpu().detach().numpy(), ((torch.linalg.eigvalsh(C1_LHS_1, UPLO='L') >= 0).sum(dim=1) == 0).cpu().detach().numpy(), sum([1.*(C2**2).reshape(bs,-1).sum(dim=1).mean() for C2 in C2s]).item(), control_penalty.item()
+    else:
+        return loss, None, None, None, None, None, None
+
+optimizer = torch.optim.Adam([param_alpha, param_miu] + list(model_W.parameters()) + list(model_Wbot.parameters()) + list(model_u_w1.parameters()) + list(model_u_w2.parameters()), lr=args.learning_rate)
 
 def trainval(X, bs=args.bs, train=True, _lambda=args._lambda, acc=False, detach=False): # trainval a set of x
     # torch.autograd.set_detect_anomaly(True)
@@ -227,6 +289,8 @@ def trainval(X, bs=args.bs, train=True, _lambda=args._lambda, acc=False, detach=
 
     total_loss = 0
     total_p1 = 0
+    total_p1_1 = 0
+    total_p1_2 = 0
     total_p2 = 0
     total_l3 = 0
     total_c4 = 0
@@ -237,23 +301,24 @@ def trainval(X, bs=args.bs, train=True, _lambda=args._lambda, acc=False, detach=
         _iter = range(len(X) // bs)
     for b in _iter:
         start = time.time()
-        x = []; xref = []; uref = []; 
+        x = []; xref = []; uref = []; w = []; 
         for id in indices[b*bs:(b+1)*bs]:
             if args.use_cuda:
                 x.append(torch.from_numpy(X[id][0]).float().cuda())
                 xref.append(torch.from_numpy(X[id][1]).float().cuda())
                 uref.append(torch.from_numpy(X[id][2]).float().cuda())
+                w.append(torch.from_numpy(X[id][3]).float().cuda())
             else:
                 x.append(torch.from_numpy(X[id][0]).float())
                 xref.append(torch.from_numpy(X[id][1]).float())
                 uref.append(torch.from_numpy(X[id][2]).float())
+                w.append(torch.from_numpy(X[id][3]).float())
 
-        x, xref, uref = (torch.stack(d).detach() for d in (x, xref, uref))
+        x, xref, uref, w = (torch.stack(d).detach() for d in (x, xref, uref, w))
         x = x.requires_grad_()
-
         start = time.time()
 
-        loss, p1, p2, l3, c4 = forward(x, xref, uref, _lambda=_lambda, verbose=False if not train else False, acc=acc, detach=detach)
+        loss, p1, p1_1, p1_2, p2, l3, c4 = forward(x, xref, uref, w, _lambda=_lambda, verbose=True if not train else False, acc=acc, detach=detach)
 
         start = time.time()
         if train:
@@ -265,10 +330,12 @@ def trainval(X, bs=args.bs, train=True, _lambda=args._lambda, acc=False, detach=
         total_loss += loss.item() * x.shape[0]
         if acc:
             total_p1 += p1.sum()
+            total_p1_1 += p1_1.sum()
+            total_p1_2 += p1_2.sum()
             total_p2 += p2.sum()
             total_l3 += l3 * x.shape[0]
             total_c4 += c4 * x.shape[0]
-    return total_loss / len(X), total_p1 / len(X), total_p2 / len(X), total_l3/ len(X), total_c4 / len(X)
+    return total_loss / len(X), total_p1 / len(X), total_p1_1 / len(X), total_p1_2 / len(X), total_p2 / len(X), total_l3 / len(X), total_c4 / len(X)
 
 
 best_acc = 0
@@ -288,29 +355,42 @@ if args.resume is not None:
     model_Wbot.load_state_dict(checkpoint['model_Wbot'])
     model_u_w1.load_state_dict(checkpoint['model_u_w1'])
     model_u_w2.load_state_dict(checkpoint['model_u_w2'])
+    param_alpha.data = checkpoint['param_alpha']
+    param_miu.data = checkpoint['param_miu']
+    if args.use_cuda:
+        param_alpha.data = param_alpha.data.cuda()
+        param_miu.data = param_miu.data.cuda()
     optimizer.load_state_dict(checkpoint['optimizer'])
     start_epoch = checkpoint['epoch'] + 1
     precs = checkpoint['precs']
-    print("Loaded model with loss/p1/p2/l3/c4: ", precs)
+    print("Loaded model with loss/p1_1/p1_2/p2/l3/c4: ", precs)
 
 for epoch in range(start_epoch, args.epochs):
     adjust_learning_rate(optimizer, epoch)
-    loss, _, _, _, _ = trainval(X_tr, train=True, _lambda=args._lambda, acc=False, detach=True if epoch < args.lr_step else False)
+    loss, _, _, _, _, _, _ = trainval(X_tr, train=True, _lambda=args._lambda, acc=False, detach=True if epoch < args.lr_step else False)
     print("Training loss: ", loss)
-    loss, p1, p2, l3, c4 = trainval(X_te, train=False, _lambda=0., acc=True, detach=False)
-    print("Epoch %d: Testing loss/p1/p2/l3/c4: "%epoch, loss, p1, p2, l3, c4)  # Ideal: 0 (total loss), 1 (probability of contraction condition being satisfied), 1 (probability of C1 being satisfied), 0 (mean of C2), 0 (mean of control penalty)
+    loss, p1, p1_1, p1_2, p2, l3, c4 = trainval(X_te, train=False, _lambda=args._lambda, acc=True, detach=False)
+    print("Epoch %d: Testing loss/p1/p1_1/p1_2/p2/l3/c4: "%epoch, loss, p1, p1_1, p1_2, p2, l3, c4)  # Ideal: 0 (total loss), 1, 1 (probability of contraction conditions being satisfied), 1 (probability of C1 being satisfied), 0 (mean of C2), 0 (mean of control penalty)
+    
+    ### wohoo ###
+    alpha = F.softplus(param_alpha)
+    miu = F.softplus(param_miu)
+    print(alpha.item(), miu.item())
+    ### wohoo ###
 
-    if p1+p2 >= best_acc:
-        best_acc = p1 + p2
+    if p1+p1_1+p1_2+p2 >= best_acc:
+        best_acc = p1 + p1_1 + p1_2 + p2
         filename = args.log+'/model_best.pth.tar'
         filename_controller = args.log+'/controller_best.pth.tar'
         torch.save({
             'args': args,
-            'precs': (loss, p1, p2, l3, c4),
+            'precs': (loss, p1, p1_1, p1_2, p2, l3, c4),
             'model_W': model_W.state_dict(),
             'model_Wbot': model_Wbot.state_dict(),
             'model_u_w1': model_u_w1.state_dict(),
             'model_u_w2': model_u_w2.state_dict(),
+            'param_alpha': param_alpha.data,
+            'param_miu': param_miu.data,
             'optimizer': optimizer.state_dict(),
             'epoch': epoch
         }, filename)

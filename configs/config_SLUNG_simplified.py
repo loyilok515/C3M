@@ -25,6 +25,11 @@ lim = 1
 XE_MIN = np.array([-lim, -lim, -lim, -lim/5, -lim/5, -lim/2, -lim/5, -lim/5, -lim, -lim, -lim, -lim/5]).reshape(-1,1)  # For state reversal
 XE_MAX = np.array([lim, lim, lim, lim/5, lim/5, lim/2, lim/5, lim/5, lim, lim, lim, lim/5]).reshape(-1,1)  # For state reversal
 
+w_MIN = np.array([-0.1, -0.1, -0.5, -0.5, -0.5, -0.1]).reshape(-1,1)
+w_MAX = np.array([0.1, 0.1, 0.5, 0.5, 0.5, 0.1]).reshape(-1,1)
+#w_MIN = np.array([0., 0., 0., 0., 0., 0.]).reshape(-1,1)
+#w_MAX = np.array([0., 0., 0., 0., 0., 0.]).reshape(-1,1)
+
 # for sampling ref
 X_INIT_MIN = np.array([0., 0., 0., 0., 0., 1.5, 0., 0., 1., 0., 0., 0.])  # According to XREF ### 0.5!!!
 X_INIT_MAX = np.array([0., 0., 0., 0., 0., 1.5, 0., 0., 1., 0., 0., 0.])  # According to XREF

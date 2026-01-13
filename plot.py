@@ -39,7 +39,7 @@ parser.add_argument('--task', type=str,
 parser.add_argument('--pretrained', type=str)
 parser.add_argument('--plot_type', type=str, default='2D')
 parser.add_argument('--plot_dims', nargs='+', type=int, default=[0,1])
-parser.add_argument('--nTraj', type=int, default=10)
+parser.add_argument('--nTraj', type=int, default=5)
 parser.add_argument('--seed', type=int, default=0)
 parser.add_argument('--sigma', type=float, default=0.)
 parser.add_argument('--save_path', type=str, default=None, help="Path to save the plot image")
@@ -48,7 +48,7 @@ args = parser.parse_args()
 np.random.seed(args.seed)
 
 system = importlib.import_module('system_'+args.task)
-f, B, _, num_dim_x, num_dim_control = get_system_wrapper(system)
+f, B, B_w, _, num_dim_x, num_dim_control = get_system_wrapper(system)
 controller = get_controller_wrapper(args.pretrained + '/controller_best.pth.tar')
 
 if __name__ == '__main__':
@@ -58,16 +58,18 @@ if __name__ == '__main__':
     time_step = config.time_step
     XE_INIT_MIN = config.XE_INIT_MIN
     XE_INIT_MAX = config.XE_INIT_MAX
+    w_MIN = config.w_sim_MIN
+    w_MAX = config.w_sim_MAX
 
     x_0, xstar_0, ustar = config.system_reset(np.random.rand())
     ustar = [u.reshape(-1,1) for u in ustar]
     xstar_0 = xstar_0.reshape(-1,1)
-    xstar, _ = EulerIntegrate(None, f, B, None, ustar, xstar_0, time_bound, time_step, with_tracking=False)
+    xstar, _ = EulerIntegrate(None, f, B, B_w, None, ustar, xstar_0, time_bound, time_step, with_tracking=False)
 
 
     fig = plt.figure(figsize=(8.0, 5.0))
     if args.plot_type=='3D':
-        # ax = fig.gca(projection='3d')
+        #ax = fig.gca(projection='3d')
         ax = fig.add_subplot(111, projection='3d')
     else:
         ax = fig.gca()
@@ -81,11 +83,11 @@ if __name__ == '__main__':
     errors = []
     xinits = []
     for _ in range(args.nTraj):
-        xe_0 = XE_INIT_MIN + np.random.rand(len(XE_INIT_MIN)) * (XE_INIT_MAX - XE_INIT_MIN) # Randomly sample XE_init
-        # xe_0 = XE_INIT_MIN + np.round(np.random.rand(len(XE_INIT_MIN))) * (XE_INIT_MAX) * 2 # Only plot XE_init_min and XE_init_max
+        # xe_0 = XE_INIT_MIN + np.random.rand(len(XE_INIT_MIN)) * (XE_INIT_MAX - XE_INIT_MIN) # Randomly sample XE_init
+        xe_0 = XE_INIT_MIN + np.round(np.random.rand(len(XE_INIT_MIN))) * (XE_INIT_MAX) * 2 # Only plot XE_init_min and XE_init_max
         xinit = xstar_0 + xe_0.reshape(-1,1)
         xinits.append(xinit)
-        x, u = EulerIntegrate(controller, f, B, xstar,ustar,xinit,time_bound,time_step,with_tracking=True,sigma=args.sigma)
+        x, u = EulerIntegrate(controller, f, B, B_w, xstar, ustar, xinit, time_bound, time_step, with_tracking=True, w_MIN=w_MIN, w_MAX=w_MAX)
         x_closed.append(x)
         controls.append(u)
 

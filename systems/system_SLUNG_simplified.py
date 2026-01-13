@@ -2,6 +2,7 @@ import torch
 
 num_dim_x = 12
 num_dim_control = 4
+num_dim_noise = 6
 
 g = 9.81
 m_p = 0.5  # mass of the payload
@@ -178,3 +179,27 @@ def Bbot_func(B):
     # Stack to shape bs x n x (n-m)
     Bbot = torch.stack(Bbot, dim=0).type(B.type())
     return Bbot
+
+
+def B_w_func(x):
+    # Compute B_w
+    bs = x.shape[0]
+    B_w = torch.cat([torch.zeros(bs, num_dim_x-num_dim_noise, num_dim_noise), torch.eye(num_dim_noise).repeat(bs, 1, 1)], dim=1).type(x.type())
+    return B_w
+
+
+def C_func(x):
+    # Compute dz_dx
+    bs = x.shape[0]
+    Q_vec = torch.tensor([1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1])
+    Q = torch.diag(Q_vec).repeat(bs, 1, 1)
+    C = torch.cat([Q, torch.zeros(bs, num_dim_control, num_dim_x)], dim=1).type(x.type())
+    return C
+
+def D_func(x):
+    # Compute dz_du
+    bs = x.shape[0]
+    R_vec = torch.tensor([1, 1, 1, 1])
+    R = torch.diag(R_vec).repeat(bs, 1, 1)
+    D = torch.cat([torch.zeros(bs, num_dim_x, num_dim_control), R], dim=1).type(x.type())
+    return D

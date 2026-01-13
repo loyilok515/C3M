@@ -28,6 +28,8 @@ parser.add_argument('--lambda', type=float, dest='_lambda', default=0.5, help='C
 parser.add_argument('--w_ub', type=float, default=10, help='Upper bound of the eigenvalue of the dual metric.')
 parser.add_argument('--w_lb', type=float, default=0.1, help='Lower bound of the eigenvalue of the dual metric.')
 parser.add_argument('--log', type=str, help='Path to a directory for storing the log.')
+parser.add_argument('--alpha', type=float, dest='_alpha', default=4, help='Noise to deviation gain')
+parser.add_argument('--miu', type=float, dest='_miu', default=2.5, help='Tube radius: miu/lambda')
 args = parser.parse_args()
 
 
@@ -36,9 +38,25 @@ effective_dim_end = 12
 system = importlib.import_module('system_'+args.task)
 f_func = system.f_func
 B_func = system.B_func
+B_w_func = system.B_w_func
+C_func = system.C_func
+D_func = system.D_func
 num_dim_x = system.num_dim_x
 num_dim_control = system.num_dim_control
+num_dim_noise = system.num_dim_noise
 
+# Bbot function
+if hasattr(system, 'Bbot_func'):
+    Bbot_func = system.Bbot_func
+if 'Bbot_func' not in locals():
+    def Bbot_func(x): # columns of Bbot forms a basis of the null space of B^T
+        bs = x.shape[0]
+        Bbot = torch.cat((torch.eye(num_dim_x-num_dim_control, num_dim_x-num_dim_control),
+            torch.zeros(num_dim_control, num_dim_x-num_dim_control)), dim=0)
+        # if args.use_cuda:
+        #     Bbot = Bbot.cuda()
+        Bbot.unsqueeze(0)
+        return Bbot.repeat(bs, 1, 1)  
 
 model = importlib.import_module('model_'+args.task)
 get_model = model.get_model
@@ -50,7 +68,7 @@ model_path = args.pretrained + '/model_best.pth.tar'
 checkpoint = torch.load(model_path, map_location=torch.device('cpu'))
 
 # Access the items
-loss, p1, p2, l3, c4 = checkpoint['precs']
+loss, p1_1, p1_2, p2, l3, c4 = checkpoint['precs']
 model_W_state = checkpoint['model_W']
 model_Wbot_state = checkpoint['model_Wbot']
 model_u_w1_state = checkpoint['model_u_w1']
@@ -65,20 +83,7 @@ model_u_w2.load_state_dict(model_u_w2_state)
 # Load the controller
 controller_path = args.pretrained + '/controller_best.pth.tar'
 _controller = torch.load(controller_path, map_location=torch.device('cpu'))
-_controller.cpu()
-
-# Bbot function
-if hasattr(system, 'Bbot_func'):
-    Bbot_func = system.Bbot_func
-if 'Bbot_func' not in locals():
-    def Bbot_func(x): # columns of Bbot forms a basis of the null space of B^T
-        bs = x.shape[0]
-        Bbot = torch.cat((torch.eye(num_dim_x-num_dim_control, num_dim_x-num_dim_control),
-            torch.zeros(num_dim_control, num_dim_x-num_dim_control)), dim=0)
-        # if args.use_cuda:
-        #     Bbot = Bbot.cuda()
-        Bbot.unsqueeze(0)
-        return Bbot.repeat(bs, 1, 1)    
+_controller.cpu()  
 
 
 def Jacobian_Matrix(M, x):
@@ -122,7 +127,81 @@ def weighted_gradients(W, v, x, detach=False):
     else:
         return (Jacobian_Matrix(W, x) * v.view(bs, 1, 1, -1)).sum(dim=3)
     
+def forward(x, xref, uref, w, _lambda, verbose=False, acc=False, detach=False):
+    # x: bs x n x 1
+    bs = x.shape[0]
+    W = W_func(x)
+    M = torch.inverse(W)
+    f = f_func(x)
+    B = B_func(x)
+    B_w = B_w_func(x)
+    C = C_func(x)
+    D = D_func(x)
+    DfDx = Jacobian(f, x)
+    DBDx = torch.zeros(bs, num_dim_x, num_dim_x, num_dim_control).type(x.type())
+    for i in range(num_dim_control):
+        DBDx[:,:,:,i] = Jacobian(B[:,:,i].unsqueeze(-1), x)
+    DB_wDx = torch.zeros(bs, num_dim_x, num_dim_x, num_dim_noise).type(x.type())
+    _Bbot = Bbot_func(B)
+    # _Bbot = Bbot_func(x)  # Bbot: bs x n x (n-m)  # For usual training
+    u = u_func(x, x - xref, uref) # u: bs x m x 1 # TODO: x - xref
+    K = Jacobian(u, x)
+    _alpha = args._alpha
+    _miu = args._miu
 
+    A = DfDx + sum([u[:, i, 0].unsqueeze(-1).unsqueeze(-1) * DBDx[:, :, :, i] for i in range(num_dim_control)]) + sum([w[:, i, 0].unsqueeze(-1).unsqueeze(-1) * DB_wDx[:, :, :, i] for i in range(num_dim_noise)])
+    dot_x = f + B.matmul(u) + B_w.matmul(w)
+    dot_M = weighted_gradients(M, dot_x, x, detach=detach) # DMDt
+    dot_W = weighted_gradients(W, dot_x, x, detach=detach) # DWDt
+    if detach:
+        RCCM_1_11 = (A + B.matmul(K)).matmul(W.detach()) + W.detach().matmul(A + B.matmul(K).transpose(1,2)) - dot_W + 2 * _lambda * W.detach()
+        RCCM_2_11 = 2 * _lambda * W.detach()
+        RCCM_2_31 = (C + D.matmul(K)).matmul(W.detach())
+    else:
+        RCCM_1_11 = (A + B.matmul(K)).matmul(W) + W.matmul(A + B.matmul(K).transpose(1,2)) - dot_W + 2 * _lambda * W
+        RCCM_2_11 = 2 * _lambda * W
+        RCCM_2_31 = (C + D.matmul(K)).matmul(W)
+
+    RCCM_1_12 = B_w
+    RCCM_1_21 = B_w.transpose(1,2)
+    RCCM_1_22 = - _miu * torch.eye(num_dim_noise).repeat(bs, 1, 1).type(x.type())
+    
+    RCCM_2_21 = torch.zeros(bs, num_dim_noise, num_dim_x).type(x.type())
+    RCCM_2_22 = (_alpha - _miu) * torch.eye(num_dim_noise).repeat(bs, 1, 1).type(x.type())
+    RCCM_2_32 = torch.zeros(bs, (num_dim_x+num_dim_control), num_dim_noise).type(x.type())
+    RCCM_2_33 = _alpha * torch.eye(num_dim_x+num_dim_control).repeat(bs, 1, 1).type(x.type())
+    RCCM_2_12 = RCCM_2_21.transpose(1,2)
+    RCCM_2_13 = RCCM_2_31.transpose(1,2)
+    RCCM_2_23 = RCCM_2_32.transpose(1,2)   
+    
+    # RCCM_1 (Condition (15))
+    RCCM_1 = torch.cat([
+        torch.cat([RCCM_1_11, RCCM_1_12], dim=2),
+        torch.cat([RCCM_1_21, RCCM_1_22], dim=2)
+    ], dim=1)
+    
+    # RCCM_2 (Condition (16))
+    RCCM_2 = torch.cat([
+        torch.cat([RCCM_2_11, RCCM_2_12, RCCM_2_13], dim=2),
+        torch.cat([RCCM_2_21, RCCM_2_22, RCCM_2_23], dim=2),
+        torch.cat([RCCM_2_31, RCCM_2_32, RCCM_2_33], dim=2)
+    ], dim=1)
+    
+    # C1
+    C1_inner = - weighted_gradients(W, f, x) + DfDx.matmul(W) + W.matmul(DfDx.transpose(1,2)) + 2 * _lambda * W
+    C1_LHS_1 = _Bbot.transpose(1,2).matmul(C1_inner).matmul(_Bbot) # this has to be a negative definite matrix
+
+    # C2
+    C2_inners = []
+    C2s = []
+    for j in range(num_dim_control):
+        C2_inner = weighted_gradients(W, B[:,:,j].unsqueeze(-1), x) - (DBDx[:,:,:,j].matmul(W) + W.matmul(DBDx[:,:,:,j].transpose(1,2)))
+        C2 = _Bbot.transpose(1,2).matmul(C2_inner).matmul(_Bbot)
+        C2_inners.append(C2_inner)
+        C2s.append(C2)
+
+    return RCCM_1, RCCM_2, C1_LHS_1, C2s
+    
 # Load the best path in numpy arrays
 data = np.load(args.pretrained + '/best_path.npz')
 x_closed = data['x_closed']
@@ -130,79 +209,89 @@ xstar = data['xstar']
 ustar = data['ustar']
 n_traj = x_closed.shape[0]  # number of trajectories
 
-for testing_traj in range(n_traj):
-    print(f"Testing trajectory {testing_traj+1}/{n_traj}...")
-    x = torch.tensor(x_closed[testing_traj, 1:, :, :], dtype=torch.float32)  # x: bs x n x 1
-    x = x.requires_grad_()
-    xref = torch.tensor(xstar[1:, :, :], dtype=torch.float32)  # xref: bs x n x 1
-    uref = torch.tensor(ustar, dtype=torch.float32)  # uref: bs x m x 1
-    bs = x.shape[0]
+x_test = torch.zeros(1, num_dim_x, 1).type(torch.float32)  # x: bs x n x 1
+x_test[:, 5, 0] = 1.5  # Set the initial length of cable to 1.5
+xref = x_test  # xref: bs x n x 1
+x_test = x_test.requires_grad_()
+uref = torch.zeros(1, num_dim_control, 1).type(torch.float32)  # uref: bs x m x 1
+w = torch.zeros(1, num_dim_noise, 1).type(torch.float32)  # w: bs x p x 1
+bs = x_test.shape[0]
 
-    def forward(x, xref, uref, _lambda=args._lambda, verbose=False, acc=False, detach=False):
-        # x: bs x n x 1
-        bs = x.shape[0]
-        W = W_func(x)
-        M = torch.inverse(W)
-        f = f_func(x)
-        B = B_func(x)
-        DfDx = Jacobian(f, x)
-        DBDx = torch.zeros(bs, num_dim_x, num_dim_x, num_dim_control).type(x.type())
-        for i in range(num_dim_control):
-            DBDx[:,:,:,i] = Jacobian(B[:,:,i].unsqueeze(-1), x)
+RCCM_1, RCCM_2, C1_LHS_1, C2s = forward(x_test, xref, uref, w, _lambda=args._lambda, verbose=False, acc=False, detach=False)
 
-        _Bbot = Bbot_func(B)  # Bbot: bs x n x (n-m)
-        # _Bbot = Bbot_func(x)  # Bbot: bs x n x (n-m)  # For usual training
-        u = u_func(x, x - xref, uref)  # u: bs x m x 1 # TODO: x - xref
-        K = Jacobian(u, x)
+# RCCM_1
+try:
+    eigvals = torch.linalg.eigvalsh(RCCM_1, UPLO='L')
+except RuntimeError as e:
+    print("eigvalsh failed:", e)
 
-        A = DfDx + sum([u[:, i, 0].unsqueeze(-1).unsqueeze(-1) * DBDx[:, :, :, i] for i in range(num_dim_control)])
-        dot_x = f + B.matmul(u)
-        dot_M = weighted_gradients(M, dot_x, x, detach=detach)  # DMDt
-        if detach:
-            Contraction = dot_M + (A + B.matmul(K)).transpose(1,2).matmul(M.detach()) + M.detach().matmul(A + B.matmul(K)) + 2 * _lambda * M.detach()
-        else:
-            Contraction = dot_M + (A + B.matmul(K)).transpose(1,2).matmul(M) + M.matmul(A + B.matmul(K)) + 2 * _lambda * M 
+analyse_RCCM_1 = ((torch.linalg.eigvalsh(RCCM_1, UPLO='L') >= 0).sum(dim=1) == 0).cpu().detach().numpy()
+print(f"RCCM_1 analysis: {analyse_RCCM_1.mean()}")
+num_pos_eigen_RCCM_1 = ((torch.linalg.eigvalsh(RCCM_1, UPLO='L') >= 0).sum(dim=1)).cpu().detach().numpy()
+print(f"Number of positive eigenvalues in RCCM_1: {num_pos_eigen_RCCM_1}")
 
-        # C1
-        C1_inner = - weighted_gradients(W, f, x) + DfDx.matmul(W) + W.matmul(DfDx.transpose(1,2)) + 2 * _lambda * W
-        C1_LHS_1 = _Bbot.transpose(1,2).matmul(C1_inner).matmul(_Bbot) # this has to be a negative definite matrix
+# RCCM_2
+try:
+    eigvals = torch.linalg.eigvalsh(RCCM_2, UPLO='L')
+except RuntimeError as e:
+    print("eigvalsh failed:", e)
 
-        # C2
-        C2_inners = []
-        C2s = []
-        for j in range(num_dim_control):
-            C2_inner = weighted_gradients(W, B[:,:,j].unsqueeze(-1), x) - (DBDx[:,:,:,j].matmul(W) + W.matmul(DBDx[:,:,:,j].transpose(1,2)))
-            C2 = _Bbot.transpose(1,2).matmul(C2_inner).matmul(_Bbot)
-            C2_inners.append(C2_inner)
-            C2s.append(C2)
-        
-        return Contraction, C1_LHS_1, C2s
+analyse_RCCM_2 = ((torch.linalg.eigvalsh(RCCM_2, UPLO='L') <= 0).sum(dim=1) == 0).cpu().detach().numpy()
+print(f"RCCM_2 analysis: {analyse_RCCM_2.mean()}")
+num_pos_eigen_RCCM_2 = ((torch.linalg.eigvalsh(RCCM_2, UPLO='L') <= 0).sum(dim=1)).cpu().detach().numpy()
+print(f"Number of negative eigenvalues in RCCM_2: {num_pos_eigen_RCCM_2}")
 
-    Contraction, C1_LHS_1, C2s = forward(x, xref, uref, _lambda=args._lambda, verbose=False, acc=False, detach=False)
+# C1_LHS_1: bs x (n-m) x (n-m)
+try:
+    eigvals_C1 = torch.linalg.eigvalsh(C1_LHS_1, UPLO='L')
+except RuntimeError as e:
+    print("eigvalsh C1 failed:", e)
+
+analyse_C1 = ((torch.linalg.eigvalsh(C1_LHS_1, UPLO='L') >= 0).sum(dim=1) == 0).cpu().detach().numpy()
+print(f"C1 analysis: {analyse_C1.mean()}")
+num_pos_eigen_C1 = ((torch.linalg.eigvalsh(C1_LHS_1, UPLO='L') >= 0).sum(dim=1)).cpu().detach().numpy()
+print(f"Number of positive eigenvalues in C1: {num_pos_eigen_C1}")
+
+# C2s: list of bs x (n-m) x (n-m)
+print(f"Sum of squared C2s: {sum([1.*(C2**2).reshape(bs,-1).sum(dim=1).mean() for C2 in C2s]).item()}")
+print('\n')
+
+print(RCCM_1.shape, RCCM_2.shape)
+
+
+# for testing_traj in range(n_traj):
+#     print(f"Testing trajectory {testing_traj+1}/{n_traj}...")
+#     x = torch.tensor(x_closed[testing_traj, 1:, :, :], dtype=torch.float32)  # x: bs x n x 1
+#     x = x.requires_grad_()
+#     xref = torch.tensor(xstar[1:, :, :], dtype=torch.float32)  # xref: bs x n x 1
+#     uref = torch.tensor(ustar, dtype=torch.float32)  # uref: bs x m x 1
+#     bs = x.shape[0]
     
-    # Contraction: bs x n x n
-    try:
-        eigvals = torch.linalg.eigvalsh(Contraction, UPLO='L')
-    except RuntimeError as e:
-        print("eigvalsh failed:", e)
-        continue
-    analyse_contraction = ((torch.linalg.eigvalsh(Contraction, UPLO='L') >= 0).sum(dim=1) == 0).cpu().detach().numpy()
-    print(f"Contraction analysis: {analyse_contraction.mean()}")
-    num_pos_eigen_contraction = ((torch.linalg.eigvalsh(Contraction, UPLO='L') >= 0).sum(dim=1)).cpu().detach().numpy()
-    print(f"Number of positive eigenvalues in contraction: {num_pos_eigen_contraction}")
+#     Contraction, C1_LHS_1, C2s = forward(x, xref, uref, _lambda=args._lambda, verbose=False, acc=False, detach=False)
+    
+#     # Contraction: bs x n x n
+#     try:
+#         eigvals = torch.linalg.eigvalsh(Contraction, UPLO='L')
+#     except RuntimeError as e:
+#         print("eigvalsh failed:", e)
+#         continue
+#     analyse_contraction = ((torch.linalg.eigvalsh(Contraction, UPLO='L') >= 0).sum(dim=1) == 0).cpu().detach().numpy()
+#     print(f"Contraction analysis: {analyse_contraction.mean()}")
+#     num_pos_eigen_contraction = ((torch.linalg.eigvalsh(Contraction, UPLO='L') >= 0).sum(dim=1)).cpu().detach().numpy()
+#     print(f"Number of positive eigenvalues in contraction: {num_pos_eigen_contraction}")
 
-    # C1_LHS_1: bs x (n-m) x (n-m)
-    try:
-        eigvals_C1 = torch.linalg.eigvalsh(C1_LHS_1, UPLO='L')
-    except RuntimeError as e:
-        print("eigvalsh C1 failed:", e)
-        continue
-    analyse_C1 = ((torch.linalg.eigvalsh(C1_LHS_1, UPLO='L') >= 0).sum(dim=1) == 0).cpu().detach().numpy()
-    print(f"C1 analysis: {analyse_C1.mean()}")
-    num_pos_eigen_C1 = ((torch.linalg.eigvalsh(C1_LHS_1, UPLO='L') >= 0).sum(dim=1)).cpu().detach().numpy()
-    print(f"Number of positive eigenvalues in C1: {num_pos_eigen_C1}")
+#     # C1_LHS_1: bs x (n-m) x (n-m)
+#     try:
+#         eigvals_C1 = torch.linalg.eigvalsh(C1_LHS_1, UPLO='L')
+#     except RuntimeError as e:
+#         print("eigvalsh C1 failed:", e)
+#         continue
+#     analyse_C1 = ((torch.linalg.eigvalsh(C1_LHS_1, UPLO='L') >= 0).sum(dim=1) == 0).cpu().detach().numpy()
+#     print(f"C1 analysis: {analyse_C1.mean()}")
+#     num_pos_eigen_C1 = ((torch.linalg.eigvalsh(C1_LHS_1, UPLO='L') >= 0).sum(dim=1)).cpu().detach().numpy()
+#     print(f"Number of positive eigenvalues in C1: {num_pos_eigen_C1}")
 
-    # C2s: list of bs x (n-m) x (n-m)
-    print(f"Sum of squared C2s: {sum([1.*(C2**2).reshape(bs,-1).sum(dim=1).mean() for C2 in C2s]).item()}")
-    print('\n')
+#     # C2s: list of bs x (n-m) x (n-m)
+#     print(f"Sum of squared C2s: {sum([1.*(C2**2).reshape(bs,-1).sum(dim=1).mean() for C2 in C2s]).item()}")
+#     print('\n')
     
